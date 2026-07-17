@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark light" />
+    <title>墨舟 · AI 小说工作台</title>
+    <script>document.documentElement.dataset.theme = localStorage.getItem("mozhou-theme") || "ink";</script>
+    <link rel="stylesheet" href="/static/styles.css?v=0.12.0" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-mark">墨</div>
+          <div><strong>墨舟</strong><span>AI 小说工作台</span></div>
+        </div>
+        <button class="button primary full" id="newNovelButton">＋ 新建作品</button>
+        <div class="side-label">我的作品</div>
+        <nav id="novelList" class="novel-list"></nav>
+        <button class="sidebar-manage" data-action="open-novel-management">⚙ 小说管理</button>
+        <button class="sidebar-manage theme-toggle" id="themeToggle" data-action="toggle-theme">☀ 切换暖纸</button>
+        <div class="sidebar-footer">
+          <span class="status-dot" id="apiDot"></span>
+          <span id="apiStatus">正在检查 Gemini…</span>
+        </div>
+      </aside>
+
+      <main class="main">
+        <section id="emptyState" class="empty-state">
+          <div class="empty-ink">墨</div>
+          <h1>从一个故事念头开始</h1>
+          <p>建立人物与规则，让每一章都记得来路。</p>
+          <div class="actions"><button class="button ghost" data-action="open-model-settings">先配置模型 API</button><button class="button primary" data-action="new-novel">创建第一部作品</button></div>
+        </section>
+
+        <section id="workspace" class="workspace hidden">
+          <header class="topbar">
+            <div>
+              <div class="eyebrow" id="novelGenre">未设置类型</div>
+              <div class="title-row">
+                <h1 id="novelTitle"></h1>
+                <button class="icon-button" id="editNovelButton" data-action="edit-novel" title="编辑作品">✎</button>
+              </div>
+            </div>
+            <div class="model-control">
+              <label>当前模型方案</label>
+              <button class="model-summary" id="modelSummary" data-action="open-model-settings">尚未配置</button>
+            </div>
+          </header>
+
+          <nav class="tabs" id="tabs">
+            <button data-tab="chapters" class="active">章节创作</button>
+            <button data-tab="characters">AI 人物档案</button>
+            <button data-tab="world">AI 世界规则</button>
+            <button data-tab="memory">AI 连续性</button>
+            <button data-tab="models">模型与 API</button>
+            <button data-tab="overview">作者大纲</button>
+            <button data-tab="manage">小说管理</button>
+          </nav>
+
+          <div id="tabContent" class="tab-content"></div>
+        </section>
+      </main>
+    </div>
+
+    <dialog id="formDialog" class="dialog">
+      <form id="dialogForm">
+        <div class="dialog-head">
+          <div><div class="eyebrow" id="dialogEyebrow"></div><h2 id="dialogTitle"></h2></div>
+          <button type="button" class="icon-button" data-action="close-dialog">×</button>
+        </div>
+        <div id="dialogFields" class="dialog-fields"></div>
+        <div class="dialog-actions">
+          <button type="button" class="button ghost" data-action="close-dialog">取消</button>
+          <button type="submit" class="button primary" id="dialogSubmit">保存</button>
+        </div>
+      </form>
+    </dialog>
+
+    <div id="loading" class="loading hidden"><div class="loader"></div><p id="loadingText">正在创作…</p></div>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <script src="/static/app.js?v=0.12.0" defer></script>
+  </body>
+</html>
