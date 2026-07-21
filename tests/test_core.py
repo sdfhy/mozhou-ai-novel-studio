@@ -8,6 +8,14 @@ from app.database import Database
 from app.repository import NotFoundError, Repository
 from app.services.craft_guidance import public_craft_guidance, render_craft_guidance
 from app.services.adult_mode import render_adult_mode_guidance
+from app.services.author_priority import (
+    OUTLINE_COVERAGE_EXPLICIT,
+    OUTLINE_COVERAGE_OPEN,
+    OUTLINE_COVERAGE_PARTIAL,
+    apply_author_contract_to_plan,
+    determine_outline_coverage,
+    render_author_priority_contract,
+)
 from app.services.genre_prompts import public_genre_guidance, render_genre_guidance, select_genre_modules
 from app.services.relationship_guidance import render_relationship_guidance, render_relationship_safety
 from app.services.prose_diagnostics import (
@@ -20,10 +28,17 @@ from app.services.prompts import (
     PLANNER_SYSTEM,
     REVIEWER_SYSTEM,
     WRITER_SYSTEM,
+    build_plan_prompt,
+    build_writer_prompt,
     format_internal_plan,
     format_memory,
     format_plan,
     render_context,
+)
+from app.services.outline_context import (
+    compile_outline_context,
+    format_reveal_nodes,
+    parse_reveal_plan,
 )
 from app.services.story_diagnostics import (
     character_observation_memories,
@@ -34,6 +49,7 @@ from app.services.story_diagnostics import (
     render_continuity_ledger,
     render_opening_ledger,
 )
+from app.services.timeline_diagnostics import diagnose_timeline
 
 
 class RepositoryTests(unittest.TestCase):
@@ -123,6 +139,145 @@ class RepositoryTests(unittest.TestCase):
 
         updated = self.repository.patch("characters", character["id"], voice="几乎不用反问句")
         self.assertEqual(updated["voice"], "几乎不用反问句")
+
+    def test_outline_segments_compile_by_chapter_and_gate_world_rules(self) -> None:
+        self.repository.patch(
+            "novels",
+            self.novel["id"],
+            outline_mode="blueprint",
+            story_outline="终局秘密：父亲位于月背天门。",
+        )
+        segment = self.repository.create(
+            "outline_segments",
+            {
+                "start_chapter": 1,
+                "end_chapter": 10,
+                "title": "星空重影",
+                "entry_state": "沈观尚不相信修仙。",
+                "outline": "第十章才确认父亲旧记录与重影有关。",
+                "reveal_plan": (
+                    "1-3｜只发现两组原始数据异常重复，不确认原因\n"
+                    "4-6｜排查缓存和设备链路，只确认异常来自原始信号\n"
+                    "7-10｜开始检索旧档案"
+                ),
+                "forbidden_reveals": "第十章前不得确认父亲与月背天门有关。",
+                "priority": 0,
+            },
+            self.novel["id"],
+        )
+        chapter = self.repository.create(
+            "chapters",
+            {
+                "number": 2,
+                "title": "",
+                "goal": "复核重复数据",
+                "outline": "",
+                "content": "",
+                "summary": "",
+                "status": "草稿",
+            },
+            self.novel["id"],
+        )
+        self.repository.create(
+            "world_entries",
+            {
+                "category": "当前规则",
+                "title": "原始数据",
+                "content": "原始数据不可擅删。",
+                "is_locked": True,
+                "visibility": "all",
+                "reveal_from_chapter": 1,
+                "source_type": "author",
+                "source_chapter_id": None,
+            },
+            self.novel["id"],
+        )
+        self.repository.create(
+            "world_entries",
+            {
+                "category": "后台规则",
+                "title": "规划器校验",
+                "content": "只供规划器核对。",
+                "is_locked": True,
+                "visibility": "planner",
+                "reveal_from_chapter": 1,
+                "source_type": "author",
+                "source_chapter_id": None,
+            },
+            self.novel["id"],
+        )
+        self.repository.create(
+            "world_entries",
+            {
+                "category": "未来规则",
+                "title": "月背天门",
+                "content": "第八章后才允许使用。",
+                "is_locked": True,
+                "visibility": "all",
+                "reveal_from_chapter": 8,
+                "source_type": "author",
+                "source_chapter_id": None,
+            },
+            self.novel["id"],
+        )
+
+        context = self.repository.context_for_chapter(chapter["id"])
+        compiled = context["outline_context"]
+        self.assertEqual(compiled["active_segments"][0]["id"], segment["id"])
+        self.assertEqual(
+            compiled["active_segments"][0]["current_directives"],
+            ["只发现两组原始数据异常重复，不确认原因"],
+        )
+        self.assertFalse(compiled["active_segments"][0]["uses_full_blueprint"])
+        self.assertNotIn("父亲位于月背天门", str(compiled["active_segments"]))
+        self.assertEqual(
+            [item["title"] for item in context["world_entries"]], ["原始数据"]
+        )
+        self.assertEqual(
+            [item["title"] for item in context["planner_world_entries"]],
+            ["原始数据", "规划器校验"],
+        )
+
+        missing = self.repository.outline_context_preview(self.novel["id"], 11)
+        self.assertTrue(missing["missing_required_segment"])
+        self.assertFalse(missing["writer_receives_master_outline"])
+
+    def test_chapter_derived_world_rules_are_source_bound(self) -> None:
+        chapter = self.repository.create(
+            "chapters",
+            {
+                "number": 1,
+                "title": "",
+                "goal": "",
+                "outline": "",
+                "content": "样品在低温下分层。",
+                "summary": "",
+                "status": "初稿",
+            },
+            self.novel["id"],
+        )
+        self.repository.ensure_world_rule(
+            self.novel["id"],
+            {
+                "category": "材料",
+                "title": "低温分层",
+                "content": "该批次样品会在低温下分层。",
+            },
+            visibility="all",
+            reveal_from_chapter=2,
+            source_type="chapter_ai",
+            source_chapter_id=chapter["id"],
+        )
+        self.assertEqual(
+            self.repository.list_for_novel("world_entries", self.novel["id"])[0][
+                "source_chapter_id"
+            ],
+            chapter["id"],
+        )
+        self.repository.delete_derived_world_entries(chapter["id"])
+        self.assertEqual(
+            self.repository.list_for_novel("world_entries", self.novel["id"]), []
+        )
 
     def test_delete_novel_cascades(self) -> None:
         chapter = self.repository.create(
@@ -425,15 +580,83 @@ class PromptTests(unittest.TestCase):
         self.assertEqual(len(public["modules"]), 12)
         self.assertIn("不会把全部技巧", public["strategy"])
 
-    def test_opening_ledger_blocks_repeated_environment_openings(self) -> None:
+    def test_opening_ledger_treats_variation_as_author_overridable_default(self) -> None:
         chapters = [
             {"number": 1, "content": "雨水敲在玻璃窗上。\n\n林野抬起头。"},
             {"number": 2, "content": "办公室里，冷气开得很足。\n\n电话响了。"},
         ]
         self.assertEqual(classify_opening(chapters[0]["content"]), "环境 / 时空交代")
         ledger = render_opening_ledger(chapters)
-        self.assertIn("硬约束", ledger)
-        self.assertIn("不得再从天气、光线", ledger)
+        self.assertIn("默认变体建议", ledger)
+        self.assertIn("若作者已经指定开篇，则本建议自动失效", ledger)
+        self.assertNotIn("硬约束", ledger)
+        self.assertNotIn("不得再从天气、光线", ledger)
+
+    def test_author_priority_classifies_explicit_partial_and_open_outlines(self) -> None:
+        context = {
+            "novel": {"style_guide": "克制写实"},
+            "chapter": {"goal": "", "outline": ""},
+            "outline_context": {"active_segments": []},
+        }
+        explicit_goal = (
+            "本章只写沈观整理桌上资料，确认一份名单；"
+            "禁止制造其他冲突；不得新增章末悬念、陌生来电或威胁。"
+        )
+        coverage, _ = determine_outline_coverage(context, explicit_goal)
+        self.assertEqual(coverage, OUTLINE_COVERAGE_EXPLICIT)
+        contract = render_author_priority_contract(context, explicit_goal)
+        self.assertIn("明确执行", contract)
+        self.assertIn(explicit_goal, contract)
+        self.assertIn("作者明确禁止新增冲突", contract)
+        self.assertIn("作者明确取消或限制钩子", contract)
+        self.assertIn("不得新增大纲外冲突", contract)
+
+        coverage, _ = determine_outline_coverage(context, "沈观复核数据")
+        self.assertEqual(coverage, OUTLINE_COVERAGE_PARTIAL)
+        coverage, _ = determine_outline_coverage(context, "继续写")
+        self.assertEqual(coverage, OUTLINE_COVERAGE_OPEN)
+
+    def test_author_contract_postprocessing_persists_exact_prohibitions(self) -> None:
+        context = {
+            "novel": {"style_guide": "克制写实"},
+            "chapter": {"goal": "", "outline": ""},
+            "outline_context": {"active_segments": []},
+        }
+        goal = (
+            "本章只写沈观整理桌上资料，确认一份名单；"
+            "禁止制造其他冲突；不得新增章末悬念。"
+        )
+        result = apply_author_contract_to_plan(
+            {
+                "author_contract": [],
+                "author_override_notes": [],
+                "must_avoid": [],
+                "outline": "整理资料并确认名单。",
+                "beats": ["整理资料", "确认名单"],
+                "ending_hook": "按作者要求自然收束",
+                "continuity_checks": [],
+            },
+            context,
+            goal,
+        )
+        self.assertEqual(result["outline_coverage"], OUTLINE_COVERAGE_EXPLICIT)
+        self.assertIn(f"本次作者直接要求原文：{goal}", result["author_contract"])
+        self.assertTrue(
+            any("禁止制造其他冲突" in item for item in result["must_avoid"])
+        )
+        self.assertTrue(
+            any("不得新增章末悬念" in item for item in result["must_avoid"])
+        )
+        self.assertTrue(
+            any("取消通用“必须设置冲突" in item for item in result["author_override_notes"])
+        )
+        self.assertTrue(
+            any("取消通用章末钩子" in item for item in result["author_override_notes"])
+        )
+        rendered = format_plan(result)
+        self.assertIn("【大纲执行模式】\n明确执行", rendered)
+        self.assertIn("【作者优先级裁决】", rendered)
+        self.assertIn(goal, rendered)
 
     def test_continuity_ledger_preserves_exact_departure_time(self) -> None:
         context = {
@@ -464,6 +687,271 @@ class PromptTests(unittest.TestCase):
         self.assertEqual(diagnostic["issues"][0]["between"], "第2章 → 第3章")
         self.assertEqual(diagnostic["issues"][0]["category"], "时间线冲突")
 
+    def test_outline_information_firewall_separates_planner_and_writer(self) -> None:
+        novel = {
+            "title": "人间铸天",
+            "genre": "现代修仙科幻",
+            "premise": "秘密核心设想：沈观跨越六百年解放盘古域",
+            "story_outline": "终局秘密：人类所在宇宙是高维试验田。",
+            "volume_outline": "数百年后文明共同飞升。",
+            "planned_ending": "沈观拒绝成为新盘古。",
+            "style_guide": "现代现实感与宇宙苍茫感",
+            "writing_rules": "后期使用文明金丹意象",
+            "forbidden_patterns": "玄都君登场前不得暴露身份",
+            "outline_mode": "blueprint",
+        }
+        segments = [{
+            "id": 1,
+            "start_chapter": 1,
+            "end_chapter": 10,
+            "title": "星空重影",
+            "entry_state": "沈观只相信可重复观测。",
+            "outline": "第十章揭示父亲早已见过同一现象。",
+            "reveal_plan": "1-3｜只发现不同坐标的数据重复，不确认原因\n4-6｜确认异常来自原始信号",
+            "forbidden_reveals": "不得出现高维试验田，也不得暗示父亲结局。",
+            "priority": 0,
+        }]
+        compiled = compile_outline_context(novel, segments, 2)
+        context = {
+            "novel": novel,
+            "characters": [{
+                "name": "沈观",
+                "role": "主角",
+                "profile": "深空阵列数据工程师，终局成为文明奠基者",
+                "voice": "克制",
+                "behavior_rules": "先保留原始数据",
+                "arc": "六百年后主动拆分自身神权",
+            }],
+            "world_entries": [],
+            "planner_world_entries": [],
+            "outline_context": compiled,
+            "chapter": {
+                "number": 2,
+                "title": "复核",
+                "goal": "复查两组重复数据",
+                "outline": "只确认重复来自不同坐标，暂不解释原因。",
+                "internal_plan": "",
+            },
+            "previous_chapters": [{
+                "number": 1,
+                "title": "误差",
+                "goal": "保存异常数据",
+                "outline": "只确认噪声重复",
+                "content": "沈观保存了两份不同坐标的原始数据。",
+                "summary": (
+                    "沈观保存两份不同坐标的异常数据。"
+                    "【伏笔与未决事项】这预示盘古域是高维试验田。"
+                ),
+            }],
+            "relevant_memories": [],
+        }
+
+        planner_prompt = build_plan_prompt(context, "复查两组重复数据", 3000)
+        self.assertIn("只发现不同坐标的数据重复", planner_prompt)
+        self.assertIn("沈观保存两份不同坐标的异常数据", planner_prompt)
+        self.assertNotIn("高维试验田", planner_prompt)
+        self.assertNotIn("盘古域", planner_prompt)
+        self.assertNotIn("文明金丹", planner_prompt)
+        self.assertNotIn("玄都君", planner_prompt)
+        self.assertNotIn("六百年", planner_prompt)
+        self.assertNotIn("文明奠基者", planner_prompt)
+        self.assertNotIn("父亲早已见过", planner_prompt)
+        self.assertNotIn("沈观拒绝成为新盘古", planner_prompt)
+
+        writer_prompt = build_writer_prompt(context, 3000)
+        self.assertIn("章节信息防火墙", writer_prompt)
+        self.assertNotIn("高维试验田", writer_prompt)
+        self.assertNotIn("父亲早已见过", writer_prompt)
+        self.assertNotIn("六百年后主动拆分", writer_prompt)
+        self.assertNotIn("沈观拒绝成为新盘古", writer_prompt)
+        self.assertNotIn("盘古域", writer_prompt)
+        self.assertNotIn("文明金丹", writer_prompt)
+        self.assertNotIn("玄都君", writer_prompt)
+        self.assertNotIn("当前细化大纲", writer_prompt)
+
+        parsed = parse_reveal_plan("第1章｜发现误差\n第2-4章：排查设备\n无章号说明")
+        self.assertEqual(
+            [(item["start_chapter"], item["end_chapter"]) for item in parsed],
+            [(1, 1), (2, 4)],
+        )
+        formatted = format_reveal_nodes(
+            [
+                {"start_chapter": 1, "end_chapter": 2, "guidance": "排查数据"},
+                {"start_chapter": 3, "end_chapter": 4, "guidance": "完成交叉验证"},
+            ],
+            1,
+            4,
+        )
+        self.assertIn("1-2｜排查数据", formatted)
+        with self.assertRaisesRegex(ValueError, "缺少第3"):
+            format_reveal_nodes(
+                [{"start_chapter": 1, "end_chapter": 2, "guidance": "排查数据"}],
+                1,
+                4,
+            )
+        timed = format_reveal_nodes(
+            [
+                {
+                    "start_chapter": 5,
+                    "end_chapter": 5,
+                    "time_start": "腊月初九午时",
+                    "time_end": "腊月初九午后",
+                    "elapsed": "约两个时辰",
+                    "guidance": "迁送受伤妖兽。",
+                }
+            ],
+            5,
+            5,
+            require_time=True,
+            require_per_chapter=True,
+        )
+        self.assertIn(
+            "第5章｜【时间：腊月初九午时→腊月初九午后｜经过：约两个时辰】",
+            timed,
+        )
+        with self.assertRaisesRegex(ValueError, "缺少起始时间"):
+            format_reveal_nodes(
+                [
+                    {
+                        "start_chapter": 5,
+                        "end_chapter": 5,
+                        "guidance": "迁送受伤妖兽。",
+                    }
+                ],
+                5,
+                5,
+                require_time=True,
+                require_per_chapter=True,
+            )
+
+        disclosure_gap = compile_outline_context(novel, segments, 8)
+        self.assertTrue(disclosure_gap["missing_required_disclosure"])
+        self.assertTrue(disclosure_gap["planning_blocked"])
+        self.assertFalse(
+            disclosure_gap["active_segments"][0]["uses_full_blueprint"]
+        )
+        self.assertNotIn(
+            "父亲早已见过",
+            "\n".join(
+                disclosure_gap["active_segments"][0]["current_directives"]
+            ),
+        )
+
+    def test_timeline_diagnostics_separates_layers_and_detects_regression(self) -> None:
+        report = diagnose_timeline(
+            [
+                {
+                    "number": 1,
+                    "title": "开书",
+                    "content": (
+                        "史弟孵在寝室看着电脑。凌晨两点半，他写下第一行正文。\n"
+                        "……\n腊月初九午后，许照野出了门。"
+                    ),
+                },
+                {
+                    "number": 2,
+                    "title": "倒退",
+                    "content": "腊月初九辰时，许照野已经站在城门前。",
+                },
+            ],
+            [
+                {
+                    "id": 1,
+                    "start_chapter": 1,
+                    "end_chapter": 2,
+                    "title": "试写",
+                    "priority": 0,
+                    "reveal_plan": (
+                        "第1章｜【时间：书中层腊月初九午后→书中层腊月初九傍晚"
+                        "｜经过：约半日】开书并切入书中。\n"
+                        "第2章｜【时间：书中层腊月初九辰时→书中层腊月初九上午"
+                        "｜经过：约两个时辰】继续行动。"
+                    ),
+                }
+            ],
+        )
+        self.assertTrue(
+            any(item["category"] == "跨章时间倒退" for item in report["issues"])
+        )
+        self.assertTrue(
+            any(
+                item["category"]
+                in {"跨章细纲时间倒退", "相邻细纲时辰倒退"}
+                for item in report["issues"]
+            )
+        )
+        chapter_one_layers = {
+            item["layer"] for item in report["chapters"][0]["layers"]
+        }
+        self.assertEqual(chapter_one_layers, {"现实层", "书中层"})
+
+    def test_overlapping_outline_segments_use_one_highest_precedence_layer(self) -> None:
+        novel = {"outline_mode": "blueprint"}
+        segments = [
+            {
+                "id": 1,
+                "start_chapter": 1,
+                "end_chapter": 10,
+                "title": "宽范围旧细纲",
+                "reveal_plan": "1-10｜沿用宽范围安排",
+                "priority": 5,
+            },
+            {
+                "id": 2,
+                "start_chapter": 4,
+                "end_chapter": 6,
+                "title": "同优先级局部细纲",
+                "reveal_plan": "4-6｜只执行局部安排",
+                "priority": 5,
+            },
+            {
+                "id": 3,
+                "start_chapter": 5,
+                "end_chapter": 5,
+                "title": "低优先级单章细纲",
+                "reveal_plan": "第5章｜制造不应出现的新冲突",
+                "priority": 4,
+            },
+        ]
+
+        compiled = compile_outline_context(novel, segments, 5)
+        self.assertEqual(len(compiled["active_segments"]), 1)
+        self.assertEqual(compiled["active_segments"][0]["id"], 2)
+        self.assertEqual(
+            compiled["active_segments"][0]["current_directives"],
+            ["只执行局部安排"],
+        )
+        self.assertNotIn("沿用宽范围安排", str(compiled["active_segments"]))
+        self.assertNotIn("制造不应出现的新冲突", str(compiled["active_segments"]))
+        self.assertIn("同时命中3份细纲", "\n".join(compiled["warnings"]))
+
+        priority_wins = compile_outline_context(
+            novel,
+            [
+                {
+                    "id": 4,
+                    "start_chapter": 1,
+                    "end_chapter": 10,
+                    "title": "高优先级宽范围",
+                    "reveal_plan": "1-10｜服从高优先级安排",
+                    "priority": 8,
+                },
+                {
+                    "id": 5,
+                    "start_chapter": 5,
+                    "end_chapter": 5,
+                    "title": "低优先级单章",
+                    "reveal_plan": "第5章｜服从低优先级安排",
+                    "priority": 7,
+                },
+            ],
+            5,
+        )
+        self.assertEqual(
+            priority_wins["active_segments"][0]["current_directives"],
+            ["服从高优先级安排"],
+        )
+
     def test_context_and_structured_formatters(self) -> None:
         context = {
             "novel": {
@@ -482,8 +970,11 @@ class PromptTests(unittest.TestCase):
         rendered = render_context(context)
         self.assertIn("锁定规则", rendered)
         self.assertIn("第1章 雨夜：收到信", rendered)
-        self.assertIn("第一阶段验证来信", rendered)
-        self.assertIn("禁止一次性解释谜底", rendered)
+        self.assertNotIn("第一阶段验证来信", rendered)
+        self.assertNotIn("切断来信循环", rendered)
+        self.assertNotIn("人物弧线", rendered)
+        self.assertIn("章节信息防火墙", rendered)
+        self.assertNotIn("禁止一次性解释谜底", rendered)
         self.assertIn("自动题材写作策略", rendered)
         self.assertIn("悬疑 / 推理 / 规则怪谈", rendered)
         self.assertIn("最近章节差异化账本", rendered)

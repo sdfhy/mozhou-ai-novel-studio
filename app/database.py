@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS novels (
     style_guide TEXT NOT NULL DEFAULT '',
     writing_rules TEXT NOT NULL DEFAULT '',
     forbidden_patterns TEXT NOT NULL DEFAULT '',
+    outline_mode TEXT NOT NULL DEFAULT 'hybrid',
     adult_mode INTEGER NOT NULL DEFAULT 0,
     adult_prompt TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT '构思中',
@@ -36,6 +37,8 @@ CREATE TABLE IF NOT EXISTS characters (
     voice TEXT NOT NULL DEFAULT '',
     behavior_rules TEXT NOT NULL DEFAULT '',
     arc TEXT NOT NULL DEFAULT '',
+    source_type TEXT NOT NULL DEFAULT 'author',
+    source_chapter_id INTEGER REFERENCES chapters(id) ON DELETE SET NULL,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -47,6 +50,10 @@ CREATE TABLE IF NOT EXISTS world_entries (
     title TEXT NOT NULL,
     content TEXT NOT NULL DEFAULT '',
     is_locked INTEGER NOT NULL DEFAULT 1,
+    visibility TEXT NOT NULL DEFAULT 'all',
+    reveal_from_chapter INTEGER NOT NULL DEFAULT 1,
+    source_type TEXT NOT NULL DEFAULT 'author',
+    source_chapter_id INTEGER REFERENCES chapters(id) ON DELETE CASCADE,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -67,11 +74,29 @@ CREATE TABLE IF NOT EXISTS chapters (
     UNIQUE(novel_id, number)
 );
 
+CREATE TABLE IF NOT EXISTS outline_segments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    novel_id INTEGER NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    start_chapter INTEGER NOT NULL CHECK(start_chapter >= 1),
+    end_chapter INTEGER NOT NULL CHECK(end_chapter >= start_chapter),
+    title TEXT NOT NULL DEFAULT '',
+    entry_state TEXT NOT NULL DEFAULT '',
+    exit_state TEXT NOT NULL DEFAULT '',
+    alignment_notes TEXT NOT NULL DEFAULT '',
+    outline TEXT NOT NULL DEFAULT '',
+    reveal_plan TEXT NOT NULL DEFAULT '',
+    forbidden_reveals TEXT NOT NULL DEFAULT '',
+    priority INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS memory_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     novel_id INTEGER NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
     source_chapter_id INTEGER REFERENCES chapters(id) ON DELETE SET NULL,
     source_chapter_number INTEGER,
+    resolved_by_chapter_id INTEGER REFERENCES chapters(id) ON DELETE SET NULL,
     kind TEXT NOT NULL DEFAULT '事件',
     title TEXT NOT NULL,
     content TEXT NOT NULL DEFAULT '',
@@ -112,6 +137,8 @@ CREATE TABLE IF NOT EXISTS chapter_versions (
 CREATE INDEX IF NOT EXISTS idx_characters_novel ON characters(novel_id);
 CREATE INDEX IF NOT EXISTS idx_world_entries_novel ON world_entries(novel_id);
 CREATE INDEX IF NOT EXISTS idx_chapters_novel_number ON chapters(novel_id, number);
+CREATE INDEX IF NOT EXISTS idx_outline_segments_novel_range
+ON outline_segments(novel_id, start_chapter, end_chapter, priority DESC);
 CREATE INDEX IF NOT EXISTS idx_memory_novel_status ON memory_items(novel_id, status);
 CREATE INDEX IF NOT EXISTS idx_memory_source_chapter ON memory_items(source_chapter_id);
 CREATE INDEX IF NOT EXISTS idx_reviews_chapter ON review_reports(chapter_id, id DESC);
@@ -136,6 +163,7 @@ class Database:
                     "planned_ending": "TEXT NOT NULL DEFAULT ''",
                     "writing_rules": "TEXT NOT NULL DEFAULT ''",
                     "forbidden_patterns": "TEXT NOT NULL DEFAULT ''",
+                    "outline_mode": "TEXT NOT NULL DEFAULT 'hybrid'",
                     "adult_mode": "INTEGER NOT NULL DEFAULT 0",
                     "adult_prompt": "TEXT NOT NULL DEFAULT ''",
                 },
@@ -147,8 +175,68 @@ class Database:
             )
             self._ensure_columns(
                 connection,
+                "characters",
+                {
+                    "source_type": "TEXT NOT NULL DEFAULT 'author'",
+                    "source_chapter_id": (
+                        "INTEGER REFERENCES chapters(id) ON DELETE SET NULL"
+                    ),
+                },
+            )
+            self._ensure_columns(
+                connection,
                 "chapters",
                 {"internal_plan": "TEXT NOT NULL DEFAULT ''"},
+            )
+            self._ensure_columns(
+                connection,
+                "memory_items",
+                {
+                    "resolved_by_chapter_id": (
+                        "INTEGER REFERENCES chapters(id) ON DELETE SET NULL"
+                    ),
+                },
+            )
+            self._ensure_columns(
+                connection,
+                "outline_segments",
+                {
+                    "exit_state": "TEXT NOT NULL DEFAULT ''",
+                    "alignment_notes": "TEXT NOT NULL DEFAULT ''",
+                },
+            )
+            added_world_columns = self._ensure_columns(
+                connection,
+                "world_entries",
+                {
+                    "visibility": "TEXT NOT NULL DEFAULT 'all'",
+                    "reveal_from_chapter": "INTEGER NOT NULL DEFAULT 1",
+                    "source_type": "TEXT NOT NULL DEFAULT 'legacy'",
+                    "source_chapter_id": (
+                        "INTEGER REFERENCES chapters(id) ON DELETE CASCADE"
+                    ),
+                },
+            )
+            if "source_type" in added_world_columns:
+                # Older unlocked rows were primarily AI suggestions. Keep them
+                # visible to the author, but stop sending them to any model
+                # until the author explicitly approves them.
+                connection.execute(
+                    """UPDATE world_entries
+                    SET source_type='legacy_ai', visibility='author'
+                    WHERE is_locked=0"""
+                )
+            connection.execute(
+                """CREATE INDEX IF NOT EXISTS idx_world_entries_source_chapter
+                ON world_entries(source_chapter_id)"""
+            )
+            connection.execute(
+                """CREATE INDEX IF NOT EXISTS idx_characters_source_chapter
+                ON characters(source_chapter_id)"""
+            )
+            connection.execute(
+                """CREATE INDEX IF NOT EXISTS idx_memory_resolved_by_chapter
+                ON memory_items(resolved_by_chapter_id)"""
             )
             self._ensure_columns(
                 connection,
@@ -159,13 +247,16 @@ class Database:
     @staticmethod
     def _ensure_columns(
         connection: sqlite3.Connection, table: str, columns: dict[str, str]
-    ) -> None:
+    ) -> set[str]:
         existing = {
             row[1] for row in connection.execute(f"PRAGMA table_info({table})").fetchall()
         }
+        added: set[str] = set()
         for name, definition in columns.items():
             if name not in existing:
                 connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+                added.add(name)
+        return added
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:

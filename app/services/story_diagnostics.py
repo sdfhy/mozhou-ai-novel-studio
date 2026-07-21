@@ -48,6 +48,10 @@ def _nonempty_lines(text: str) -> list[str]:
     return [line.strip() for line in str(text or "").splitlines() if line.strip()]
 
 
+def _factual_summary_head(text: str) -> str:
+    return str(text or "").split("【", 1)[0].strip()
+
+
 def classify_opening(text: str) -> str:
     lines = _nonempty_lines(text)
     if not lines:
@@ -89,9 +93,9 @@ def render_opening_ledger(chapters: list[dict[str, Any]]) -> str:
     warning = ""
     if latest_environment_run >= 2:
         warning = (
-            "\n硬约束：最近连续两章以上都是“环境 / 时空交代”。本章第一段不得再从天气、光线、"
-            "气味、室温、远景或地点介绍写起；应从人物正在做的事、正在说的话、尚未处理的后果、"
-            "具体物件或直接承接上一章的动作进入。不要先写一段环境再执行。"
+            "\n默认变体建议：最近连续两章以上都是“环境 / 时空交代”。若作者本章大纲没有明确指定"
+            "环境、时空或仪式性重复开篇，可改从人物动作、话语、尚未处理的后果或具体物件进入；"
+            "若作者已经指定开篇，则本建议自动失效。"
         )
     dominant = counts.most_common(1)[0]
     return (
@@ -125,7 +129,10 @@ def render_continuity_ledger(context: dict[str, Any]) -> str:
     if not previous:
         return "这是第一章，没有上一章可衔接。仍须保持作者总纲、人物和世界规则一致。"
     last = previous[-1]
-    ending = str(last.get("content", ""))[-650:].strip() or str(last.get("summary", "")).strip()
+    ending = (
+        str(last.get("content", ""))[-650:].strip()
+        or _factual_summary_head(last.get("summary", ""))
+    )
     exact_facts = extract_continuity_sentences(previous)
     memory_rows = []
     for item in context.get("hard_continuity_memories", []):
