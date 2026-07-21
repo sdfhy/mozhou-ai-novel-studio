@@ -9,3 +9,8 @@ data/*.json
 data/*.tmp
 data/*.log
 data/backups/
+
+# Local one-off migrations containing unpublished novel outlines/character data
+scripts/annotate_shanhe_outline_times.py
+scripts/update_shanhe_character_cards.py
+scripts/update_shanhe_outline_11_16.py

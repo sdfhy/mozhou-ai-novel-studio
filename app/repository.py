@@ -6,24 +6,53 @@ import sqlite3
 from typing import Any
 
 from .database import Database
+from .services.outline_context import compile_outline_context, public_outline_context
 
 
 TABLE_FIELDS = {
     "novels": (
         "title", "genre", "premise", "story_outline", "volume_outline",
         "planned_ending", "style_guide", "writing_rules", "forbidden_patterns",
-        "adult_mode", "adult_prompt", "status",
+        "outline_mode", "adult_mode", "adult_prompt", "status",
     ),
-    "characters": ("name", "role", "profile", "voice", "behavior_rules", "arc"),
-    "world_entries": ("category", "title", "content", "is_locked"),
+    "characters": (
+        "name", "role", "profile", "voice", "behavior_rules", "arc",
+        "source_type", "source_chapter_id",
+    ),
+    "world_entries": (
+        "category", "title", "content", "is_locked", "visibility",
+        "reveal_from_chapter", "source_type", "source_chapter_id",
+    ),
+    "outline_segments": (
+        "start_chapter", "end_chapter", "title", "entry_state", "exit_state",
+        "alignment_notes", "outline", "reveal_plan", "forbidden_reveals",
+        "priority",
+    ),
     "chapters": (
         "number", "title", "goal", "outline", "internal_plan",
         "content", "summary", "status",
     ),
 }
 
+FIELD_DEFAULTS: dict[str, Any] = {
+    "adult_mode": 0,
+    "outline_mode": "hybrid",
+    "is_locked": 1,
+    "visibility": "all",
+    "reveal_from_chapter": 1,
+    "source_type": "author",
+    "source_chapter_id": None,
+    "start_chapter": 1,
+    "end_chapter": 1,
+    "priority": 0,
+}
+
 
 class NotFoundError(LookupError):
+    pass
+
+
+class ChapterRollbackError(RuntimeError):
     pass
 
 
@@ -54,7 +83,7 @@ class Repository:
 
     def create(self, table: str, data: dict[str, Any], novel_id: int | None = None) -> dict[str, Any]:
         fields = TABLE_FIELDS[table]
-        values = [data.get(field, 0 if field == "adult_mode" else "") for field in fields]
+        values = [data.get(field, FIELD_DEFAULTS.get(field, "")) for field in fields]
         columns = list(fields)
         if novel_id is not None:
             columns.insert(0, "novel_id")
@@ -70,7 +99,7 @@ class Repository:
 
     def update(self, table: str, item_id: int, data: dict[str, Any]) -> dict[str, Any]:
         fields = TABLE_FIELDS[table]
-        values = [data.get(field, "") for field in fields]
+        values = [data.get(field, FIELD_DEFAULTS.get(field, "")) for field in fields]
         assignments = ", ".join(f"{field}=?" for field in fields)
         with self.database.connect() as connection:
             cursor = connection.execute(
@@ -105,7 +134,12 @@ class Repository:
                 raise NotFoundError("记录不存在")
 
     def list_for_novel(self, table: str, novel_id: int) -> list[dict[str, Any]]:
-        order = "number ASC" if table == "chapters" else "id ASC"
+        if table == "chapters":
+            order = "number ASC"
+        elif table == "outline_segments":
+            order = "start_chapter ASC, end_chapter ASC, priority DESC, id ASC"
+        else:
+            order = "id ASC"
         with self.database.connect() as connection:
             rows = connection.execute(
                 f"SELECT * FROM {table} WHERE novel_id=? ORDER BY {order}", (novel_id,)
@@ -124,13 +158,33 @@ class Repository:
         novel_id = chapter["novel_id"]
         chapters = self.list_for_novel("chapters", novel_id)
         previous = [item for item in chapters if item["number"] < chapter["number"]]
+        characters = [
+            item
+            for item in self.list_for_novel("characters", novel_id)
+            if not (
+                item.get("source_type") == "chapter_ai"
+                and item.get("source_chapter_id") == chapter_id
+            )
+        ]
         query = " ".join(
             str(chapter.get(field, "")) for field in ("title", "goal", "outline")
         )
+        novel = self.get_novel(novel_id)
+        outline_context = compile_outline_context(
+            novel,
+            self.list_for_novel("outline_segments", novel_id),
+            chapter["number"],
+        )
         return {
-            "novel": self.get_novel(novel_id),
-            "characters": self.list_for_novel("characters", novel_id),
-            "world_entries": self.list_for_novel("world_entries", novel_id),
+            "novel": novel,
+            "characters": characters,
+            "world_entries": self.world_entries_for_chapter(
+                novel_id, chapter["number"], audience="writer"
+            ),
+            "planner_world_entries": self.world_entries_for_chapter(
+                novel_id, chapter["number"], audience="planner"
+            ),
+            "outline_context": outline_context,
             "chapter": chapter,
             "previous_chapters": previous[-8:],
             "relevant_memories": self.search_memories(
@@ -155,7 +209,103 @@ class Repository:
             "stable_character_traits": self.stable_character_traits(novel_id),
         }
 
-    def ensure_character(self, novel_id: int, data: dict[str, Any]) -> dict[str, Any] | None:
+    def context_for_detail_outline(self, novel_id: int) -> dict[str, Any]:
+        """Privileged author-side context used only to compile a range plan."""
+
+        return {
+            "novel": self.get_novel(novel_id),
+            "characters": self.list_for_novel("characters", novel_id),
+            "world_entries": self.list_for_novel("world_entries", novel_id),
+            "outline_segments": self.list_for_novel(
+                "outline_segments", novel_id
+            ),
+            "chapters": self.list_for_novel("chapters", novel_id),
+        }
+
+    def context_for_next_chapter(
+        self, novel_id: int, chapter_number: int, goal: str
+    ) -> dict[str, Any]:
+        novel = self.get_novel(novel_id)
+        chapters = self.list_for_novel("chapters", novel_id)
+        return {
+            "novel": novel,
+            "characters": self.list_for_novel("characters", novel_id),
+            "world_entries": self.world_entries_for_chapter(
+                novel_id, chapter_number, audience="writer"
+            ),
+            "planner_world_entries": self.world_entries_for_chapter(
+                novel_id, chapter_number, audience="planner"
+            ),
+            "outline_context": compile_outline_context(
+                novel,
+                self.list_for_novel("outline_segments", novel_id),
+                chapter_number,
+            ),
+            "chapter": {"number": chapter_number, "goal": goal, "outline": ""},
+            "previous_chapters": chapters[-8:],
+            "relevant_memories": self.search_memories(
+                novel_id, goal, limit=18, before_chapter_number=chapter_number
+            ),
+            "hard_continuity_memories": self.hard_continuity_memories(
+                novel_id, before_chapter_number=chapter_number
+            ),
+            "stable_character_traits": self.stable_character_traits(
+                novel_id, before_chapter_number=chapter_number
+            ),
+            "pending_character_observations": self.pending_character_observations(
+                novel_id, before_chapter_number=chapter_number
+            ),
+        }
+
+    def outline_context_preview(
+        self, novel_id: int, chapter_number: int
+    ) -> dict[str, Any]:
+        novel = self.get_novel(novel_id)
+        compiled = compile_outline_context(
+            novel,
+            self.list_for_novel("outline_segments", novel_id),
+            chapter_number,
+        )
+        preview = public_outline_context(compiled)
+        preview["planner_world_entries"] = [
+            {"id": item["id"], "title": item["title"]}
+            for item in self.world_entries_for_chapter(
+                novel_id, chapter_number, audience="planner"
+            )
+        ]
+        preview["writer_world_entries"] = [
+            {"id": item["id"], "title": item["title"]}
+            for item in self.world_entries_for_chapter(
+                novel_id, chapter_number, audience="writer"
+            )
+        ]
+        return preview
+
+    def world_entries_for_chapter(
+        self, novel_id: int, chapter_number: int, *, audience: str
+    ) -> list[dict[str, Any]]:
+        rows = self.list_for_novel("world_entries", novel_id)
+        visible: list[dict[str, Any]] = []
+        for item in rows:
+            scope = str(item.get("visibility") or "all")
+            reveal_from = max(1, int(item.get("reveal_from_chapter") or 1))
+            if reveal_from > chapter_number or scope == "author":
+                continue
+            if audience == "planner":
+                if scope in {"all", "planner"}:
+                    visible.append(item)
+            elif scope == "all":
+                visible.append(item)
+        return visible
+
+    def ensure_character(
+        self,
+        novel_id: int,
+        data: dict[str, Any],
+        *,
+        source_type: str = "outline_ai",
+        source_chapter_id: int | None = None,
+    ) -> dict[str, Any] | None:
         name = str(data.get("name", "")).strip()
         if not name:
             return None
@@ -173,10 +323,21 @@ class Repository:
             "voice": str(data.get("voice", "")).strip(),
             "behavior_rules": str(data.get("behavior_rules", "")).strip(),
             "arc": str(data.get("arc", "")).strip(),
+            "source_type": source_type,
+            "source_chapter_id": source_chapter_id,
         }
         return self.create("characters", normalized, novel_id)
 
-    def ensure_world_rule(self, novel_id: int, data: dict[str, Any]) -> dict[str, Any] | None:
+    def ensure_world_rule(
+        self,
+        novel_id: int,
+        data: dict[str, Any],
+        *,
+        visibility: str = "author",
+        reveal_from_chapter: int = 1,
+        source_type: str = "outline_ai",
+        source_chapter_id: int | None = None,
+    ) -> dict[str, Any] | None:
         title = str(data.get("title", "")).strip()
         content = str(data.get("content", "")).strip()
         if not title or not content:
@@ -187,14 +348,56 @@ class Repository:
                 (novel_id, title),
             ).fetchone()
         if existing:
-            return dict(existing)
+            existing_item = dict(existing)
+            if (
+                source_type == "chapter_ai"
+                and not bool(existing_item.get("is_locked"))
+                and existing_item.get("source_type")
+                in {"outline_ai", "legacy_ai"}
+            ):
+                return self.patch(
+                    "world_entries",
+                    existing_item["id"],
+                    category=(
+                        str(data.get("category", "世界规则")).strip()
+                        or "世界规则"
+                    ),
+                    title=title,
+                    content=content,
+                    is_locked=0,
+                    visibility="all",
+                    reveal_from_chapter=max(1, int(reveal_from_chapter)),
+                    source_type="chapter_ai",
+                    source_chapter_id=source_chapter_id,
+                )
+            return existing_item
         normalized = {
             "category": str(data.get("category", "世界规则")).strip() or "世界规则",
             "title": title,
             "content": content,
             "is_locked": False,
+            "visibility": visibility,
+            "reveal_from_chapter": max(1, int(reveal_from_chapter)),
+            "source_type": source_type,
+            "source_chapter_id": source_chapter_id,
         }
         return self.create("world_entries", normalized, novel_id)
+
+    def delete_derived_world_entries(self, source_chapter_id: int) -> None:
+        with self.database.connect() as connection:
+            connection.execute(
+                """DELETE FROM world_entries
+                WHERE source_chapter_id=? AND source_type='chapter_ai'""",
+                (source_chapter_id,),
+            )
+
+    def delete_derived_characters(self, source_chapter_id: int) -> None:
+        with self.database.connect() as connection:
+            connection.execute(
+                """DELETE FROM characters
+                WHERE source_chapter_id=? AND source_type='chapter_ai'""",
+                (source_chapter_id,),
+            )
 
     @staticmethod
     def _memory_terms(text: str) -> set[str]:
@@ -336,7 +539,7 @@ class Repository:
         with self.database.connect() as connection:
             cursor = connection.execute(
                 """UPDATE memory_items SET kind=?, title=?, content=?, entities=?, importance=?, status=?,
-                updated_at=CURRENT_TIMESTAMP WHERE id=?""",
+                resolved_by_chapter_id=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?""",
                 values,
             )
             if not cursor.rowcount:
@@ -368,7 +571,13 @@ class Repository:
                 )
         return [item for item in self.list_memories(novel_id) if item["source_chapter_id"] == chapter_id]
 
-    def resolve_memories(self, novel_id: int, memory_ids: list[int]) -> None:
+    def resolve_memories(
+        self,
+        novel_id: int,
+        memory_ids: list[int],
+        *,
+        resolved_by_chapter_id: int | None = None,
+    ) -> None:
         parsed_ids: set[int] = set()
         for item_id in memory_ids:
             try:
@@ -383,10 +592,149 @@ class Repository:
         placeholders = ", ".join("?" for _ in valid_ids)
         with self.database.connect() as connection:
             connection.execute(
-                f"""UPDATE memory_items SET status='已解决', updated_at=CURRENT_TIMESTAMP
-                WHERE novel_id=? AND id IN ({placeholders})""",
-                (novel_id, *valid_ids),
+                f"""UPDATE memory_items
+                SET status='已解决', resolved_by_chapter_id=?,
+                    updated_at=CURRENT_TIMESTAMP
+                WHERE novel_id=? AND status='有效'
+                  AND id IN ({placeholders})""",
+                (resolved_by_chapter_id, novel_id, *valid_ids),
             )
+
+    @staticmethod
+    def _clear_chapter_effects(
+        connection: sqlite3.Connection, chapter_id: int
+    ) -> dict[str, int]:
+        """Remove only state derived from one chapter and reopen facts it resolved."""
+
+        counts = {
+            "memories": connection.execute(
+                "SELECT COUNT(*) FROM memory_items WHERE source_chapter_id=?",
+                (chapter_id,),
+            ).fetchone()[0],
+            "world_entries": connection.execute(
+                """SELECT COUNT(*) FROM world_entries
+                WHERE source_chapter_id=? AND source_type='chapter_ai'""",
+                (chapter_id,),
+            ).fetchone()[0],
+            "characters": connection.execute(
+                """SELECT COUNT(*) FROM characters
+                WHERE source_chapter_id=? AND source_type='chapter_ai'""",
+                (chapter_id,),
+            ).fetchone()[0],
+            "reopened_memories": connection.execute(
+                """SELECT COUNT(*) FROM memory_items
+                WHERE resolved_by_chapter_id=?""",
+                (chapter_id,),
+            ).fetchone()[0],
+        }
+        connection.execute(
+            """UPDATE memory_items
+            SET status='有效', resolved_by_chapter_id=NULL,
+                updated_at=CURRENT_TIMESTAMP
+            WHERE resolved_by_chapter_id=?""",
+            (chapter_id,),
+        )
+        connection.execute(
+            "DELETE FROM memory_items WHERE source_chapter_id=?",
+            (chapter_id,),
+        )
+        connection.execute(
+            """DELETE FROM world_entries
+            WHERE source_chapter_id=? AND source_type='chapter_ai'""",
+            (chapter_id,),
+        )
+        connection.execute(
+            """DELETE FROM characters
+            WHERE source_chapter_id=? AND source_type='chapter_ai'""",
+            (chapter_id,),
+        )
+        return counts
+
+    def clear_chapter_effects(self, chapter_id: int) -> dict[str, int]:
+        self.get("chapters", chapter_id)
+        with self.database.connect() as connection:
+            return self._clear_chapter_effects(connection, chapter_id)
+
+    def chapter_rollback_preview(self, chapter_id: int) -> dict[str, Any]:
+        chapter = self.get("chapters", chapter_id)
+        with self.database.connect() as connection:
+            later = connection.execute(
+                """SELECT id, number, title FROM chapters
+                WHERE novel_id=? AND number>? ORDER BY number""",
+                (chapter["novel_id"], chapter["number"]),
+            ).fetchall()
+            memories = connection.execute(
+                """SELECT id, title FROM memory_items
+                WHERE source_chapter_id=? ORDER BY id""",
+                (chapter_id,),
+            ).fetchall()
+            world_entries = connection.execute(
+                """SELECT id, title FROM world_entries
+                WHERE source_chapter_id=? AND source_type='chapter_ai'
+                ORDER BY id""",
+                (chapter_id,),
+            ).fetchall()
+            characters = connection.execute(
+                """SELECT id, name FROM characters
+                WHERE source_chapter_id=? AND source_type='chapter_ai'
+                ORDER BY id""",
+                (chapter_id,),
+            ).fetchall()
+            reopened = connection.execute(
+                """SELECT id, title FROM memory_items
+                WHERE resolved_by_chapter_id=? ORDER BY id""",
+                (chapter_id,),
+            ).fetchall()
+            review_count = connection.execute(
+                "SELECT COUNT(*) FROM review_reports WHERE chapter_id=?",
+                (chapter_id,),
+            ).fetchone()[0]
+            version_count = connection.execute(
+                "SELECT COUNT(*) FROM chapter_versions WHERE chapter_id=?",
+                (chapter_id,),
+            ).fetchone()[0]
+        return {
+            "chapter_id": chapter_id,
+            "chapter_number": chapter["number"],
+            "chapter_title": chapter["title"],
+            "can_rollback": not later,
+            "later_chapters": [dict(item) for item in later],
+            "effects": {
+                "memories": [dict(item) for item in memories],
+                "world_entries": [dict(item) for item in world_entries],
+                "characters": [dict(item) for item in characters],
+                "reopened_memories": [dict(item) for item in reopened],
+                "review_count": review_count,
+                "version_count": version_count,
+            },
+        }
+
+    def delete_chapter_stage(self, chapter_id: int) -> dict[str, Any]:
+        """Atomically remove the latest chapter and every state change it owns."""
+
+        chapter = self.get("chapters", chapter_id)
+        with self.database.connect() as connection:
+            later = connection.execute(
+                """SELECT number FROM chapters
+                WHERE novel_id=? AND number>? ORDER BY number LIMIT 1""",
+                (chapter["novel_id"], chapter["number"]),
+            ).fetchone()
+            if later:
+                raise ChapterRollbackError(
+                    f"只能从最新章节向前回退；请先删除第{later['number']}章及其后的阶段"
+                )
+            effects = self._clear_chapter_effects(connection, chapter_id)
+            cursor = connection.execute(
+                "DELETE FROM chapters WHERE id=?",
+                (chapter_id,),
+            )
+            if not cursor.rowcount:
+                raise NotFoundError("章节不存在")
+        return {
+            "deleted_chapter_id": chapter_id,
+            "deleted_chapter_number": chapter["number"],
+            "effects": effects,
+        }
 
     def search_memories(
         self,

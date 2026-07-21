@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class NovelInput(BaseModel):
@@ -13,6 +13,9 @@ class NovelInput(BaseModel):
     style_guide: str = ""
     writing_rules: str = ""
     forbidden_patterns: str = ""
+    outline_mode: str = Field(
+        default="hybrid", pattern="^(blueprint|hybrid|exploratory)$"
+    )
     adult_mode: bool = False
     adult_prompt: str = ""
     status: str = Field(default="构思中", max_length=30)
@@ -32,6 +35,46 @@ class WorldEntryInput(BaseModel):
     title: str = Field(min_length=1, max_length=120)
     content: str = ""
     is_locked: bool = True
+    visibility: str = Field(default="all", pattern="^(all|planner|author)$")
+    reveal_from_chapter: int = Field(default=1, ge=1)
+
+
+class OutlineSegmentInput(BaseModel):
+    start_chapter: int = Field(ge=1)
+    end_chapter: int = Field(ge=1)
+    title: str = Field(default="", max_length=160)
+    entry_state: str = ""
+    exit_state: str = ""
+    alignment_notes: str = ""
+    outline: str = ""
+    reveal_plan: str = ""
+    forbidden_reveals: str = ""
+    priority: int = Field(default=0, ge=-100, le=100)
+
+    @model_validator(mode="after")
+    def validate_range(self) -> "OutlineSegmentInput":
+        if self.end_chapter < self.start_chapter:
+            raise ValueError("结束章节不能早于开始章节")
+        return self
+
+
+class DetailOutlineRequest(BaseModel):
+    start_chapter: int = Field(ge=1)
+    end_chapter: int = Field(ge=1)
+    instruction: str = ""
+    model: str | None = None
+
+    @model_validator(mode="after")
+    def validate_range(self) -> "DetailOutlineRequest":
+        if self.end_chapter < self.start_chapter:
+            raise ValueError("结束章节不能早于开始章节")
+        if self.end_chapter - self.start_chapter > 199:
+            raise ValueError("一次最多细化200章，请拆成多个阶段")
+        return self
+
+
+class OutlineModeInput(BaseModel):
+    outline_mode: str = Field(pattern="^(blueprint|hybrid|exploratory)$")
 
 
 class ChapterInput(BaseModel):
@@ -81,8 +124,15 @@ class ReviewRequest(BaseModel):
 
 class ReviseRequest(BaseModel):
     instruction: str = ""
+    mode: str = Field(default="review", pattern="^(review|author)$")
     model: str | None = None
     auto_summarize: bool = True
+
+    @model_validator(mode="after")
+    def validate_instruction(self) -> "ReviseRequest":
+        if self.mode == "author" and not self.instruction.strip():
+            raise ValueError("按作者意见改稿时，请先填写具体修改要求")
+        return self
 
 
 class VersionRestoreRequest(BaseModel):

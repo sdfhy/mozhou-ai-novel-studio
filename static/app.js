@@ -1,7 +1,7 @@
 const state = {
   novels: [], novel: null, chapterId: null, tab: "chapters", health: null,
   dialogSubmit: null, review: null, versions: [], memoryQuery: "", memoryStatus: "全部",
-  modelSettings: null, availableModels: [],
+  modelSettings: null, availableModels: [], outlinePreview: null,
 };
 
 const $ = (selector) => document.querySelector(selector);
@@ -137,6 +137,7 @@ async function loadNovels(preferredId = null) {
 async function selectNovel(id) {
   const previousChapterId = state.chapterId;
   state.novel = await api(`/api/novels/${id}`);
+  state.outlinePreview = null;
   const chapterExists = state.novel.chapters.some((item) => item.id === state.chapterId);
   state.chapterId = chapterExists ? state.chapterId : state.novel.chapters.at(-1)?.id || null;
   if (state.chapterId !== previousChapterId) { state.review = null; state.versions = []; }
@@ -161,7 +162,7 @@ function renderNovelList() {
 
 function renderTab() {
   document.querySelectorAll("#tabs button").forEach((button) => button.classList.toggle("active", button.dataset.tab === state.tab));
-  const renderers = { chapters: renderChapters, characters: renderCharacters, world: renderWorld, memory: renderMemory, models: renderModelSettings, overview: renderOverview, manage: renderNovelManagement };
+  const renderers = { chapters: renderChapters, outlines: renderDetailedOutlines, characters: renderCharacters, world: renderWorld, memory: renderMemory, timeline: renderTimeline, models: renderModelSettings, overview: renderOverview, manage: renderNovelManagement };
   const renderer = renderers[state.tab];
   if (!renderer) return;
   try {
@@ -220,16 +221,19 @@ function chapterEditor(chapter) {
         <button class="button ghost" data-action="save-chapter">保存</button>
         <button class="button ghost" data-action="show-versions">版本 ${state.versions.length || ""}</button>
         <button class="button secondary" data-action="generate-chapter">生成正文</button>
+        <button class="button danger" data-action="delete-chapter" data-id="${chapter.id}">删除并回退</button>
         <button class="button ghost" data-action="batch-write">批量写多章</button>
         <button class="button primary" data-action="plan-next">写下一章</button>
       </div>
     </div>
     <div class="editor-grid">
       <div class="stack">
-        <div class="panel"><div class="panel-head"><strong>作者目标</strong></div>
-          <textarea id="chapterGoal" class="goal-area" placeholder="这章必须推进什么？">${esc(chapter.goal)}</textarea></div>
-        <div class="panel"><div class="panel-head"><strong>章节方案</strong><span>普通话版 · 专业校验留在后台</span></div>
-          <textarea id="chapterOutline" class="outline-area" placeholder="先填写提纲，或使用剧情导演规划下一章。">${esc(chapter.outline)}</textarea></div>
+        <div class="panel"><div class="panel-head"><strong>作者目标</strong><span>本章最高优先</span></div>
+          <textarea id="chapterGoal" class="goal-area" placeholder="这章必须推进什么？明确写出的要求与禁令会优先于通用写作规则。">${esc(chapter.goal)}</textarea>
+          <small>作者明确要求“不写什么”时，AI 不得用改名、换形式或制造相似事件绕过禁令。</small></div>
+        <div class="panel"><div class="panel-head"><strong>章节方案</strong><span>作者确认稿 · 决定本章内容边界</span></div>
+          <textarea id="chapterOutline" class="outline-area" placeholder="写清本章事件与顺序；只写一部分时，AI 只补空白；留空时才允许自由设计。">${esc(chapter.outline)}</textarea>
+          <small>细纲足够明确时严格照写，只补转场、动作与表达；细纲只明确一部分时锁定已写内容，并可在未写部分自由设计；没有可执行细纲时可整体自由设计冲突与钩子。任何明确禁令始终生效。</small></div>
       </div>
       <div class="stack">
         <div class="panel"><div class="panel-head"><strong>正文</strong><span>${count.toLocaleString()} 字</span></div>
@@ -242,14 +246,14 @@ function chapterEditor(chapter) {
 }
 
 function reviewPanel() {
-  if (!state.review) return `<div class="panel review-panel"><div class="panel-head"><strong>编辑审稿</strong><button class="button small" data-action="review-chapter">AI 审稿</button></div>
-    <div class="review-empty">从人物一致性、时间线、逻辑、节奏、语言和章末钩子六个方向检查本章。</div></div>`;
+  if (!state.review) return `<div class="panel review-panel"><div class="panel-head"><strong>审稿与改稿</strong><div class="actions"><button class="button small" data-action="review-chapter">AI 审稿</button><button class="button small primary" data-action="author-revise-chapter">按我的意见改稿</button></div></div>
+    <div class="review-empty">作者可以不经过 AI 审稿，直接提出具体修改要求；AI 审稿则只检查人物、连续性、逻辑和明确硬伤。</div></div>`;
   const review = state.review;
   const issues = review.issues || [];
-  const passed = Boolean(review.passed) || issues.length === 0;
+  const passed = issues.length === 0;
   return `<div class="panel review-panel">
     <div class="panel-head"><div class="score-line"><strong>交付验收</strong><span class="review-status ${passed ? "passed" : "needs-work"}">${passed ? "可以通过" : "需要返修"}</span><span class="score ${review.overall_score >= 80 ? "good" : review.overall_score >= 60 ? "mid" : "low"}">${review.overall_score} 分</span></div>
-      <div class="actions"><button class="button small" data-action="review-chapter">重新验收</button>${passed ? "" : `<button class="button small primary" data-action="revise-chapter">按硬伤返修</button>`}</div></div>
+      <div class="actions"><button class="button small" data-action="review-chapter">重新验收</button><button class="button small" data-action="author-revise-chapter">按我的意见改稿</button>${passed ? "" : `<button class="button small primary" data-action="revise-chapter">按审稿报告返修</button>`}</div></div>
     <div class="review-body"><p class="verdict">${esc(review.verdict)}</p>
       ${issues.length ? `<div class="issue-list">${issues.map((item) => `<article class="issue"><span class="severity severity-${esc(item.severity)}">${esc(item.severity)}</span><strong>${esc(item.category)}</strong><p>${esc(item.evidence)}</p><p class="suggestion">修复：${esc(item.suggestion)}</p></article>`).join("")}</div>` : `<p class="review-empty">达到可用初稿标准，没有必须返修的问题。</p>`}
     </div></div>`;
@@ -274,7 +278,82 @@ function renderWorld() {
     <div class="card-grid">${state.novel.world_entries.length ? state.novel.world_entries.map((item) => `
       <article class="card"><div class="card-top"><div><h3>${esc(item.title)}</h3><span class="tag ${item.is_locked ? "locked" : ""}">${esc(item.category)}${item.is_locked ? " · 已锁定" : ""}</span></div>
         <div class="card-actions"><button class="icon-button" data-action="edit-world" data-id="${item.id}">✎</button><button class="icon-button" data-action="delete-world" data-id="${item.id}">×</button></div></div>
-        <p>${esc(item.content || "尚未填写具体规则")}</p></article>`).join("") : `<div class="empty-mini">还没有世界规则。先记录能力边界、时间规则或绝对不能违反的设定。</div>`}</div>`;
+        <p>${esc(item.content || "尚未填写具体规则")}</p>
+        <div class="rule-meta"><span>${item.visibility === "author" ? "仅作者可见" : item.visibility === "planner" ? "仅规划器可用" : "规划器与主笔可用"}</span><span>第 ${item.reveal_from_chapter || 1} 章起</span><span>${item.source_type === "chapter_ai" ? "正文验证生成" : item.source_type === "outline_ai" || item.source_type === "legacy_ai" ? "AI 建议" : "作者规则"}</span></div>
+      </article>`).join("") : `<div class="empty-mini">还没有世界规则。先记录能力边界、时间规则或绝对不能违反的设定。</div>`}</div>`;
+}
+
+function outlineModeName(mode) {
+  return ({ blueprint: "蓝图模式", hybrid: "混合模式", exploratory: "探索模式" })[mode] || "混合模式";
+}
+
+function outlinePolicyName(policy) {
+  return ({
+    withheld_due_to_active_segment: "已命中细纲，总纲不进入本章规划",
+    planner_fallback: "无细纲，仅规划器回退参考总纲",
+    blocked_missing_segment: "蓝图缺口：自动规划会被阻止",
+    blocked_missing_disclosure: "揭露节点缺口：自动规划会被阻止",
+    exploratory_recent_context_only: "只用近期正文与作者本章方向",
+  })[policy] || policy || "等待预检";
+}
+
+function outlinePreviewPanel() {
+  const preview = state.outlinePreview;
+  if (!preview) return `<div class="outline-preview-empty">输入章号并运行预检，就能确认这一章会读取哪段细纲，以及总纲是否被隔离。</div>`;
+  const segments = preview.active_segments || [];
+  const plannerRules = (preview.planner_world_entries || []).map((item) => esc(item.title)).join("、") || "无";
+  const writerRules = (preview.writer_world_entries || []).map((item) => esc(item.title)).join("、") || "无";
+  return `<div class="outline-preview-result ${preview.planning_blocked ? "warning" : ""}">
+    <div class="preview-verdict"><strong>第 ${preview.chapter_number} 章</strong><span>${esc(outlinePolicyName(preview.master_policy))}</span></div>
+    <div class="preview-facts"><span>主笔读取总纲：<b>${preview.writer_receives_master_outline ? "是" : "否"}</b></span><span>命中细纲：<b>${segments.length}</b></span><span>自动规划：<b>${preview.planning_blocked ? "已阻止" : "可执行"}</b></span></div>
+    ${segments.map((item) => `<section><strong>${esc(item.title)} · ${esc(item.position)}</strong><p>${(item.current_directives || []).map((line) => esc(line)).join("<br>") || "按作者本章目标最低限度推进"}</p>${item.missing_disclosure_node ? `<small>这一章没有匹配节点；完整区间蓝图仍然隔离，蓝图模式会阻止规划。</small>` : `<small>已命中由总纲逐层编译的本章节点。</small>`}</section>`).join("")}
+    <section><strong>当前可用世界规则</strong><p>规划器：${plannerRules}<br>主笔：${writerRules}</p></section>
+    ${(preview.warnings || []).length ? `<ul class="preview-warnings">${preview.warnings.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>` : ""}
+  </div>`;
+}
+
+function renderDetailedOutlines() {
+  const novel = state.novel;
+  const segments = novel.outline_segments || [];
+  const nextChapter = Math.max(0, ...novel.chapters.map((item) => item.number)) + 1;
+  const previewChapter = state.outlinePreview?.chapter_number || nextChapter;
+  $("#tabContent").innerHTML = `
+    <div class="section-head"><div><h2>细化大纲与信息防火墙</h2><p>总纲决定终点，区间细纲决定怎样抵达，逐章节点决定本章推进哪一步；正文只执行编译后的章节方案。</p></div>
+      <div class="actions"><button class="button secondary" data-action="ai-outline-segment">AI 根据总纲细化</button><button class="button primary" data-action="new-outline-segment">＋ 手动添加区间</button></div></div>
+    <div class="outline-control-grid">
+      <section class="settings-card outline-mode-settings">
+        <div class="settings-card-head"><div><span class="step-number">01</span><h3>选择大纲工作方式</h3></div><span class="secure-note">${esc(outlineModeName(novel.outline_mode))}</span></div>
+        <div class="field"><label>本书模式</label><select id="outlineModeSelect">
+          <option value="blueprint" ${novel.outline_mode === "blueprint" ? "selected" : ""}>蓝图模式：没有对应细纲就停止自动续写</option>
+          <option value="hybrid" ${!novel.outline_mode || novel.outline_mode === "hybrid" ? "selected" : ""}>混合模式：有细纲优先，无细纲时规划器参考总纲</option>
+          <option value="exploratory" ${novel.outline_mode === "exploratory" ? "selected" : ""}>探索模式：无细纲时只根据已写剧情继续</option>
+        </select></div>
+        <div class="mode-explanation">
+          <p><strong>蓝图模式</strong>适合《人间铸天》这种总纲很完整的长篇，缺细纲时宁可停下。</p>
+          <p><strong>探索模式</strong>适合只有设想、希望边写边发现的小说，不让未来总纲绑死正文。</p>
+        </div>
+        <button class="button secondary full" data-action="save-outline-mode">保存工作方式</button>
+      </section>
+      <section class="settings-card">
+        <div class="settings-card-head"><div><span class="step-number">02</span><h3>本章上下文预检</h3></div><span class="secure-note">不调用模型</span></div>
+        <div class="preview-control"><input id="outlinePreviewChapter" type="number" min="1" value="${previewChapter}" /><button class="button ghost" data-action="preview-outline-context">检查第几章会读什么</button></div>
+        ${outlinePreviewPanel()}
+      </section>
+    </div>
+    <div class="section-head outline-list-head"><div><h2>章节区间</h2><p>“区间蓝图”只存作者后台；“逐章执行节点”必须带起止时间，命中后才会进入当前规划。</p></div><span class="tag">${segments.length} 个区间</span></div>
+    <div class="outline-segment-list">${segments.length ? segments.map((item) => `
+      <article class="outline-segment-card">
+        <div class="outline-segment-head"><div><span class="range-badge">第 ${item.start_chapter}—${item.end_chapter} 章</span><h3>${esc(item.title || "未命名细纲")}</h3></div>
+          <div class="card-actions"><button class="icon-button" data-action="edit-outline-segment" data-id="${item.id}">✎</button><button class="icon-button" data-action="delete-outline-segment" data-id="${item.id}">×</button></div></div>
+        <div class="outline-segment-grid">
+          <section><strong>进入区间时已知状态</strong><p>${esc(item.entry_state || "以最近正文和连续性记忆为准")}</p></section>
+          <section><strong>区间结束必须达到</strong><p>${esc(item.exit_state || "尚未填写可验证的离场状态")}</p></section>
+          <section><strong>与总纲怎样对齐 · 仅作者后台</strong><p>${esc(item.alignment_notes || "尚未填写")}</p></section>
+          <section class="author-blueprint"><strong>区间蓝图 · 仅作者后台</strong><p>${esc(item.outline || "尚未填写")}</p></section>
+          <section><strong>逐章执行与揭露节点</strong><p>${esc(item.reveal_plan || "尚未填写；蓝图模式会在缺失章号处停止规划")}</p></section>
+          <section><strong>静默保密边界 · 仅作者后台</strong><p>${esc(item.forbidden_reveals || "不提前兑现区间后续转折")}</p></section>
+        </div>
+      </article>`).join("") : `<div class="empty-mini">还没有细化大纲。若使用蓝图模式，请先建立覆盖下一章的区间；例如第1—30章，再用“按章披露节点”拆出1—5、6—10章各自允许推进的内容。</div>`}</div>`;
 }
 
 function renderMemory() {
@@ -288,6 +367,68 @@ function renderMemory() {
     <div class="memory-stats"><div><strong>${memories.length}</strong><span>事实卡片</span></div><div><strong>${activeCount}</strong><span>当前有效</span></div><div><strong>${hardFacts}</strong><span>硬连续性事实</span></div><div><strong>${unresolved}</strong><span>未决伏笔 / 任务</span></div></div>
     <div class="memory-filters"><input id="memorySearch" value="${esc(state.memoryQuery)}" placeholder="搜索人物、地点、伏笔或事实…" /><select id="memoryStatus"><option ${state.memoryStatus === "全部" ? "selected" : ""}>全部</option><option ${state.memoryStatus === "有效" ? "selected" : ""}>有效</option><option ${state.memoryStatus === "已解决" ? "selected" : ""}>已解决</option></select></div>
     <div class="memory-list" id="memoryCards">${memoryCards(memories)}</div>`;
+}
+
+function timelineIssueCard(item) {
+  const evidence = Array.isArray(item.evidence) ? item.evidence.filter(Boolean) : [];
+  const severityClass = item.severity === "冲突" ? "conflict" : "check";
+  return `<article class="timeline-issue ${severityClass}">
+    <div class="timeline-issue-head"><span>${esc(item.severity || "需核对")}</span><strong>${esc(item.category || "时间问题")}</strong><small>${esc(item.between || "")}${item.layer ? ` · ${esc(item.layer)}` : ""}</small></div>
+    <p>${esc(item.message || "")}</p>
+    ${evidence.length ? `<ul>${evidence.map((line) => `<li>${esc(line)}</li>`).join("")}</ul>` : ""}
+    ${item.suggestion ? `<p class="timeline-suggestion">处理：${esc(item.suggestion)}</p>` : ""}
+  </article>`;
+}
+
+function timelineChapterCard(item) {
+  const layers = Array.isArray(item.layers) ? item.layers : [];
+  const outlineTime = item.outline_time;
+  return `<article class="timeline-chapter ${item.has_content ? "" : "planned"}">
+    <div class="timeline-chapter-head"><strong>第 ${item.chapter_number} 章${item.title ? ` · ${esc(item.title)}` : ""}</strong><span>${item.has_content ? "已有正文" : "尚未写正文"}</span></div>
+    <div class="timeline-outline-time">${outlineTime
+      ? `<b>细纲：</b>${esc(outlineTime.start)} → ${esc(outlineTime.end)} <small>经过 ${esc(outlineTime.elapsed)}</small>`
+      : `<b>细纲：</b><span class="missing-time">未标注起止时间</span>`}</div>
+    ${layers.length ? `<div class="timeline-layers">${layers.map((layer) => `
+      <section><span>${esc(layer.layer)}</span><p>${esc(layer.date)} · ${esc(layer.start)} → ${esc(layer.end)}</p></section>`).join("")}</div>`
+      : `<p class="timeline-no-prose">${item.has_content ? "正文中没有提取到明确日期或时辰。" : "正文生成后会在这里核对实际时间。"}</p>`}
+  </article>`;
+}
+
+function renderTimeline() {
+  const report = state.novel.timeline_diagnostics || {};
+  const issues = Array.isArray(report.issues) ? report.issues : [];
+  const chapters = Array.isArray(report.chapters) ? report.chapters : [];
+  const outline = report.outline || {};
+  const missing = Array.isArray(outline.missing_time_chapters) ? outline.missing_time_chapters : [];
+  const statusClass = Number(report.hard_issue_count || 0) ? "conflict" : issues.length ? "check" : "clear";
+  $("#tabContent").innerHTML = `
+    <div class="section-head"><div><h2>独立时间线检测</h2><p>不用模型，分别核对现实层与书中层的日期、时辰、跨日顺序，以及正文是否偏离细纲时间。</p></div>
+      <button class="button primary" data-action="refresh-timeline">重新检测</button></div>
+    <div class="timeline-stats">
+      <div><strong>${Number(report.chapter_count || 0)}</strong><span>章节记录</span></div>
+      <div><strong>${Number(report.hard_issue_count || 0)}</strong><span>明确冲突</span></div>
+      <div><strong>${issues.length}</strong><span>全部待核对</span></div>
+      <div><strong>${Number(outline.tagged_node_count || 0)} / ${Number(outline.node_count || 0)}</strong><span>细纲时间已标注</span></div>
+    </div>
+    <section class="timeline-verdict ${statusClass}"><strong>${esc(report.status || "尚未检测")}</strong><p>${esc(report.note || "只依据正文和细纲中的明确时间词判断。")}</p></section>
+    ${missing.length ? `<section class="timeline-missing"><strong>细纲缺少时间标注</strong><p>第 ${missing.join("、")} 章。统一格式为：<code>【时间：起始→结束｜经过：时长】</code></p></section>` : ""}
+    <div class="timeline-layout">
+      <section><div class="timeline-section-title"><h3>发现的问题</h3><span>${issues.length} 项</span></div>
+        <div class="timeline-issues">${issues.length ? issues.map(timelineIssueCard).join("") : `<div class="empty-mini">当前正文与细纲没有发现明确的时间倒退或冲突。</div>`}</div></section>
+      <section><div class="timeline-section-title"><h3>逐章时间账本</h3><span>现实层 / 书中层分开</span></div>
+        <div class="timeline-chapters">${chapters.length ? chapters.map(timelineChapterCard).join("") : `<div class="empty-mini">还没有章节或细纲时间可检测。</div>`}</div></section>
+    </div>`;
+}
+
+async function refreshTimeline() {
+  loading(true, "正在核对正文与细纲中的日期、时辰和跨日顺序…");
+  try {
+    state.novel.timeline_diagnostics = await api(`/api/novels/${state.novel.id}/timeline-diagnostics`);
+    renderTimeline();
+    toast(state.novel.timeline_diagnostics.status || "时间线检测完成", Boolean(state.novel.timeline_diagnostics.hard_issue_count));
+  } finally {
+    loading(false);
+  }
 }
 
 function memoryCards(memories = state.novel.memory_items || []) {
@@ -361,12 +502,12 @@ function renderOverview() {
   const novel = state.novel;
   const total = novel.chapters.reduce((sum, item) => sum + item.content.replace(/\s/g, "").length, 0);
   $("#tabContent").innerHTML = `
-    <div class="section-head"><div><h2>作者大纲与 AI 资料</h2><p>你负责全书大纲；AI 自动维护人物、规则、章节任务、正文规范和连续性。</p></div><div class="actions">
+    <div class="section-head"><div><h2>作者总纲与 AI 资料</h2><p>总纲是作者层的长线罗盘，不会再原样发送给正文主笔；具体章节由“细化大纲”控制披露。</p></div><div class="actions">
       <button class="button danger" data-action="delete-novel">删除作品</button><button class="button ghost" data-action="edit-generated-settings">查看 / 修正 AI 资料</button><button class="button secondary" data-action="generate-story-outline">AI 重新整理资料</button><button class="button primary" data-action="edit-novel">编辑作者大纲</button></div></div>
     <div class="overview-grid outline-grid">
       <article class="card prose-box"><h3>AI 提炼的核心卖点</h3><p>${esc(novel.premise || "等待 AI 从作者大纲中提炼")}</p></article>
       <article class="card prose-box"><h3>预定结局</h3><p>${esc(novel.planned_ending || "尚未填写")}</p></article>
-      <article class="card prose-box wide author-outline"><h3>作者全书大纲（最高依据）</h3><p>${esc(novel.story_outline || "尚未填写")}</p></article>
+      <article class="card prose-box wide author-outline"><h3>作者全书总纲 · 作者层长线蓝图</h3><p>${esc(novel.story_outline || "尚未填写")}</p><small>总纲不会直接进入正文主笔上下文。当前章节优先读取对应细纲；没有细纲时按“${esc(outlineModeName(novel.outline_mode))}”处理。</small></article>
       <article class="card prose-box wide mode-card ${novel.adult_mode ? "adult" : ""}"><div class="genre-guide-head"><h3>作品模式</h3><span>${novel.adult_mode ? "成人模式" : "普通模式"}</span></div>
         <p>${novel.adult_mode ? esc(novel.adult_prompt || "未填写额外成人写作要求；按作者大纲和章节方向调用成人主笔。") : "使用普通正文主笔；与成人模式遵守相同的固定亲密关系边界。"}</p>
         <small>修改位置：点击右上角“编辑作者大纲”。成人主笔模型在“模型与 API”中选择。</small></article>
@@ -374,6 +515,7 @@ function renderOverview() {
       ${craftGuidanceCard(novel.craft_guidance)}
       ${storyDiagnosticsCard(novel.story_diagnostics)}
       <article class="card prose-box wide"><h3>分卷 / 阶段推进</h3><p>${esc(novel.volume_outline || "尚未填写")}</p></article>
+      <article class="card prose-box"><h3>作者全局最高写法要求</h3><p>${esc(novel.style_guide || "尚未填写")}</p><small>对每章生效；作者明确禁令不会被通用冲突、反转或钩子规则覆盖。</small></article>
       <article class="card prose-box"><h3>正文执行规范</h3><p>${esc(novel.writing_rules || novel.style_guide || "尚未填写")}</p></article>
       <article class="card prose-box"><h3>禁止写法</h3><p>${esc(novel.forbidden_patterns || "尚未填写")}</p></article>
     </div><div class="stat-line">${novel.status} · ${novel.chapters.length} 章 · 约 ${total.toLocaleString()} 字 · ${novel.characters.length} 位人物</div>`;
@@ -430,7 +572,7 @@ function renderModelSettings() {
 function field(name, label, value = "", type = "input", placeholder = "") {
   const control = type === "textarea"
     ? `<textarea name="${name}" placeholder="${esc(placeholder)}">${esc(value)}</textarea>`
-    : `<input name="${name}" type="${type}" value="${esc(value)}" placeholder="${esc(placeholder)}" ${type === "number" ? 'min="1"' : ""} />`;
+    : `<input name="${name}" type="${type}" value="${esc(value)}" placeholder="${esc(placeholder)}" />`;
   return `<div class="field"><label>${label}</label>${control}</div>`;
 }
 
@@ -455,21 +597,27 @@ async function onDialogSubmit(event) {
 }
 
 function novelDialog(novel = null) {
-  openDialog({ eyebrow: "作者只负责两件事之一", title: novel ? "编辑作者全书大纲" : "粘贴你的全书大纲", submit: "保存并让 AI 整理资料",
+  openDialog({ eyebrow: "作者层长线蓝图", title: novel ? "编辑作者全书总纲" : "建立作品总纲", submit: "保存并让 AI 整理资料",
     fields: field("title", "书名", novel?.title, "input", "暂定名也可以") +
       `<div class="field two">${field("genre", "类型", novel?.genre, "input", "如：都市悬疑")}${field("status", "状态", novel?.status || "构思中", "input")}</div>` +
+      `<div class="field"><label>大纲工作方式</label><select name="outline_mode">
+        <option value="blueprint" ${novel?.outline_mode === "blueprint" ? "selected" : ""}>蓝图模式：细纲缺失时停止自动续写</option>
+        <option value="hybrid" ${!novel?.outline_mode || novel?.outline_mode === "hybrid" ? "selected" : ""}>混合模式：细纲优先，总纲只作规划回退</option>
+        <option value="exploratory" ${novel?.outline_mode === "exploratory" ? "selected" : ""}>探索模式：无细纲时只根据已写剧情继续</option>
+      </select><small>完整大纲的长篇建议选蓝图模式；只有方向、希望边写边发现的作品建议选探索模式。</small></div>` +
       `<div class="adult-mode-choice"><div><strong>选择这本书的创作模式</strong><small>两种模式遵守完全相同的固定边界；成人模式只负责切换模型和加载补充要求。</small></div>
         <label><input type="radio" name="adult_mode" value="false" ${!novel?.adult_mode ? "checked" : ""}/><span><b>普通模式</b><em>使用正文主笔模型</em></span></label>
         <label><input type="radio" name="adult_mode" value="true" ${novel?.adult_mode ? "checked" : ""}/><span><b>成人模式</b><em>使用成人主笔模型，按大纲选择性启用补充要求</em></span></label>
       </div>` +
-      field("story_outline", "作者全书大纲", novel?.story_outline || novel?.premise, "textarea", "写清主线、关键转折和你想要的结局。人物档案、世界规则和分卷结构交给 AI 整理。") +
-      field("style_guide", "额外文风偏好（可选）", novel?.style_guide, "textarea", "只写你特别在意的感觉；不填也可以。") +
+      field("story_outline", "作者全书总纲", novel?.story_outline || novel?.premise, "textarea", "写清主线、关键转折和结局。它只作为作者层长线蓝图，不会原样灌给正文主笔。") +
+      field("style_guide", "作者全局最高写法要求（可选）", novel?.style_guide, "textarea", "这里的要求对每章生效。可写：安静日常章不要强造冲突；没有明确细纲才允许自由设计；禁止大纲外反转、陌生人或来电。明确禁令不会被通用写作规则覆盖。") +
       field("adult_prompt", "成人模式补充要求（仅成人模式调用）", novel?.adult_prompt, "textarea", "填写本书在成熟关系、情绪、视角和叙事节奏方面的额外要求。不会覆盖所有作品固定边界。"),
     onSubmit: async (data) => {
       if (!data.title.trim()) throw new Error("书名不能为空");
       if (!data.story_outline.trim()) throw new Error("请先填写作者全书大纲");
       const body = {
         title: data.title, genre: data.genre, status: data.status, story_outline: data.story_outline,
+        outline_mode: data.outline_mode,
         adult_mode: data.adult_mode === "true", adult_prompt: data.adult_prompt,
         style_guide: data.style_guide, premise: novel?.premise || "", volume_outline: novel?.volume_outline || "",
         planned_ending: novel?.planned_ending || "", writing_rules: novel?.writing_rules || "",
@@ -499,7 +647,8 @@ function generatedSettingsDialog() {
     onSubmit: async (data) => {
       const body = {
         title: novel.title, genre: novel.genre, status: novel.status, story_outline: novel.story_outline,
-        style_guide: novel.style_guide, adult_mode: Boolean(novel.adult_mode), adult_prompt: novel.adult_prompt || "", ...data,
+        style_guide: novel.style_guide, outline_mode: novel.outline_mode || "hybrid",
+        adult_mode: Boolean(novel.adult_mode), adult_prompt: novel.adult_prompt || "", ...data,
       };
       await api(`/api/novels/${novel.id}`, { method: "PUT", body });
       await selectNovel(novel.id); state.tab = "overview"; renderTab(); toast("AI作品资料已修正");
@@ -526,14 +675,111 @@ function worldDialog(item = null) {
   openDialog({ eyebrow: "设定约束", title: item ? `编辑 ${item.title}` : "添加世界规则", fields:
     `<div class="field two">${field("title", "规则名称", item?.title)}${field("category", "分类", item?.category || "世界规则", "input", "能力体系 / 地点 / 组织")}</div>` +
     field("content", "具体内容", item?.content, "textarea", "写清有效条件、代价、边界与例外") +
+    `<div class="field two"><div class="field"><label>发送范围</label><select name="visibility">
+      <option value="all" ${!item?.visibility || item?.visibility === "all" ? "selected" : ""}>规划器与主笔可用</option>
+      <option value="planner" ${item?.visibility === "planner" ? "selected" : ""}>仅规划器可用</option>
+      <option value="author" ${item?.visibility === "author" ? "selected" : ""}>仅作者保存，不发送模型</option>
+    </select></div>${field("reveal_from_chapter", "最早可用章节", item?.reveal_from_chapter || 1, "number")}</div>` +
     `<label class="check-field"><input name="is_locked" type="checkbox" ${item?.is_locked !== 0 ? "checked" : ""}/> 设为硬规则，生成时必须遵守</label>`,
     onSubmit: async (data) => {
       if (!data.title.trim()) throw new Error("规则名称不能为空");
       data.is_locked = data.is_locked === "on";
+      data.reveal_from_chapter = Number(data.reveal_from_chapter || 1);
       await api(item ? `/api/world/${item.id}` : `/api/novels/${state.novel.id}/world`, { method: item ? "PUT" : "POST", body: data });
       await selectNovel(state.novel.id); toast("世界规则已保存");
     },
   });
+}
+
+function outlineSegmentDialog(item = null) {
+  const nextChapter = Math.max(1, Math.max(0, ...state.novel.chapters.map((chapter) => chapter.number)) + 1);
+  const persisted = Boolean(item?.id);
+  openDialog({
+    eyebrow: "章节级蓝图",
+    title: persisted ? `编辑 ${item.title || "细化大纲"}` : item ? "检查并保存 AI 细纲草案" : "添加细化大纲区间",
+    submit: "保存章节区间",
+    fields:
+      `<div class="review-brief"><strong>不是简单隔离，而是逐层编译</strong><p>区间蓝图负责对齐总纲，逐章节点负责把它拆成连续动作。每章必须标注起止时间和经过时长；完整蓝图和保密边界只留在作者后台。</p></div>` +
+      `<div class="field two">${field("start_chapter", "开始章节", item?.start_chapter || nextChapter, "number")}${field("end_chapter", "结束章节", item?.end_chapter || (nextChapter + 9), "number")}</div>` +
+      field("title", "区间名称", item?.title, "input", "例如：第一阶段·星空重影") +
+      field("entry_state", "进入区间时已经成立的状态", item?.entry_state, "textarea", "只写这个区间开始前，人物和读者已经知道的事实。") +
+      field("exit_state", "区间结束必须达到的状态", item?.exit_state, "textarea", "写成可由正文验证的结果：人物知道什么、关系/资源/地点怎样变化，并能直接作为下一段入口。") +
+      field("alignment_notes", "与总纲的对齐说明（仅作者后台）", item?.alignment_notes, "textarea", "说明本区间推进总纲哪条因果；若已写正文偏离，写清如何逐步拉回。") +
+      field("outline", "区间完整蓝图（仅作者后台）", item?.outline, "textarea", "写清这段故事的因果、转折、阶段结果。未来谜底可以写在这里，但不会直接发给主笔。") +
+      field("reveal_plan", "逐章执行与揭露节点（每章单列并标注时间）", item?.reveal_plan, "textarea", "必须覆盖区间每一章。每行格式：第11章｜【时间：腊月十二夜→腊月十三日黄昏｜经过：约一日】承接上一章结尾，完成本章剧情并留下可验证状态") +
+      field("forbidden_reveals", "静默保密边界（仅作者后台）", item?.forbidden_reveals, "textarea", "列出本区间绝不能提前出现的真相、身份和术语；这些文字不会发送给章节模型。") +
+      field("priority", "重叠区间优先级（-100 至 100）", item?.priority || 0, "number"),
+    onSubmit: async (data) => {
+      data.start_chapter = Number(data.start_chapter);
+      data.end_chapter = Number(data.end_chapter);
+      data.priority = Number(data.priority || 0);
+      if (!Number.isInteger(data.start_chapter) || data.start_chapter < 1) throw new Error("开始章节必须是正整数");
+      if (!Number.isInteger(data.end_chapter) || data.end_chapter < data.start_chapter) throw new Error("结束章节不能早于开始章节");
+      if (data.priority < -100 || data.priority > 100) throw new Error("优先级应在 -100 到 100 之间");
+      await api(
+        persisted ? `/api/outline-segments/${item.id}` : `/api/novels/${state.novel.id}/outline-segments`,
+        { method: persisted ? "PUT" : "POST", body: data },
+      );
+      await selectNovel(state.novel.id);
+      state.tab = "outlines";
+      renderTab();
+      toast("细化大纲区间已保存");
+    },
+  });
+}
+
+function aiOutlineSegmentDialog() {
+  const nextChapter = Math.max(1, Math.max(0, ...state.novel.chapters.map((chapter) => chapter.number)) + 1);
+  openDialog({
+    eyebrow: "总纲 → 区间施工图",
+    title: "让 AI 编译细化大纲草案",
+    submit: "生成草案并人工检查",
+    fields:
+      `<div class="review-brief"><strong>这次调用可以读取完整总纲</strong><p>它只在作者后台分析总纲、已写事实和现有细纲，生成覆盖所选章号的逐章节点。草案不会直接保存，确认后才进入章节工作流。</p></div>` +
+      `<div class="field two">${field("start_chapter", "开始章节", nextChapter, "number")}${field("end_chapter", "结束章节", nextChapter + 9, "number")}</div>` +
+      field("instruction", "本区间补充要求（可选）", "", "textarea", "例如：这十章只完成科研排错和父亲旧档案首次出现；给人物关系与日常留出篇幅。"),
+    onSubmit: async (data) => {
+      const startChapter = Number(data.start_chapter);
+      const endChapter = Number(data.end_chapter);
+      if (!Number.isInteger(startChapter) || startChapter < 1) throw new Error("开始章节必须是正整数");
+      if (!Number.isInteger(endChapter) || endChapter < startChapter) throw new Error("结束章节不能早于开始章节");
+      if (endChapter - startChapter > 199) throw new Error("一次最多细化 200 章，请拆成多个阶段");
+      loading(true, "AI 正在分析总纲、已写事实与现有细纲，编译逐章节点…");
+      let draft;
+      try {
+        draft = await api(`/api/novels/${state.novel.id}/ai/outline-segment-draft`, {
+          method: "POST",
+          body: {
+            start_chapter: startChapter,
+            end_chapter: endChapter,
+            instruction: data.instruction || "",
+            model: model(),
+          },
+        });
+      } finally {
+        loading(false);
+      }
+      setTimeout(() => outlineSegmentDialog(draft), 0);
+    },
+  });
+}
+
+async function saveOutlineMode() {
+  const outlineMode = $("#outlineModeSelect").value;
+  await api(`/api/novels/${state.novel.id}/outline-mode`, {
+    method: "PATCH", body: { outline_mode: outlineMode },
+  });
+  await selectNovel(state.novel.id);
+  state.tab = "outlines";
+  renderTab();
+  toast(`已切换为${outlineModeName(outlineMode)}`);
+}
+
+async function previewOutlineContext() {
+  const chapterNumber = Number($("#outlinePreviewChapter").value);
+  if (!Number.isInteger(chapterNumber) || chapterNumber < 1) throw new Error("请输入有效章号");
+  state.outlinePreview = await api(`/api/novels/${state.novel.id}/outline-context?chapter_number=${chapterNumber}`);
+  renderDetailedOutlines();
 }
 
 function memoryDialog(item = null) {
@@ -564,7 +810,7 @@ function planDialog() {
       try {
         const result = await runChapterPipeline(data.goal, Number(data.target_words), data.auto_review === "on");
         state.tab = "chapters"; await selectNovel(state.novel.id);
-        const passed = !result.finalReview || Boolean(result.finalReview.passed) || !(result.finalReview.issues || []).length;
+        const passed = !result.finalReview || !(result.finalReview.issues || []).length;
         toast(result.chapter.summary_warning ? "正文已完成，但资料整理需要稍后重试" : result.wasRevised ? (passed ? "本章已自动返修并通过验收" : "本章已返修一次，仍有硬伤请你决定") : (passed ? "本章正文、概括和资料更新已全部完成" : "正文已完成，验收发现硬伤"), Boolean(result.chapter.summary_warning || !passed));
       } catch (error) {
         if (state.chapterId) { state.tab = "chapters"; await selectNovel(state.novel.id); }
@@ -589,14 +835,14 @@ async function runChapterPipeline(goal, targetWords, autoReview = false, stage =
   if (autoReview) {
     stage("交付编辑正在验收正文，只检查必须返修的硬伤…");
     finalReview = await api(`/api/chapters/${chapter.id}/ai/review`, { method: "POST", body: { model: model() } });
-    const passed = Boolean(finalReview.passed) || !(finalReview.issues || []).length;
+    const passed = !(finalReview.issues || []).length;
     if (!passed) {
       stage("发现明确硬伤，AI 正在自动返修一次并重新整理记忆…");
       chapter = await api(`/api/chapters/${chapter.id}/ai/revise`, {
         method: "POST",
         body: {
           instruction: "只修复验收报告列出的硬伤，不做无关的风格改写，不改变作者给出的本章方向。",
-          model: model(), auto_summarize: true,
+          mode: "review", model: model(), auto_summarize: true,
         },
       });
       wasRevised = true;
@@ -650,7 +896,7 @@ function batchWriteDialog() {
           if (result.chapter.summary_warning) {
             throw new Error(`第 ${currentNumber} 章正文已保存，但连续性记忆整理失败；为避免后续吃书，批量任务已经停止`);
           }
-          const passed = !result.finalReview || Boolean(result.finalReview.passed) || !(result.finalReview.issues || []).length;
+          const passed = !result.finalReview || !(result.finalReview.issues || []).length;
           if (autoReview && !passed) {
             throw new Error(`第 ${currentNumber} 章自动返修后仍未通过验收；请作者决定后再继续`);
           }
@@ -686,11 +932,47 @@ function reviseDialog() {
     `<div class="review-brief"><strong>审稿任务书</strong><p>${esc(state.review?.rewrite_brief || "按审稿报告修复本章问题")}</p></div>` +
     field("instruction", "作者补充要求（可选）", "", "textarea", "例如：保留开头的雨夜场景；不要削弱女主的主动性。"),
     onSubmit: async (data) => {
+      await saveChapter(true);
       $("#formDialog").close(); loading(true, "改稿作者正在返修，原正文已自动留存版本…");
       try {
-        const chapter = await api(`/api/chapters/${state.chapterId}/ai/revise`, { method: "POST", body: { instruction: data.instruction, model: model(), auto_summarize: true } });
+        const chapter = await api(`/api/chapters/${state.chapterId}/ai/revise`, { method: "POST", body: { instruction: data.instruction, mode: "review", model: model(), auto_summarize: true } });
         await selectNovel(state.novel.id);
         toast(chapter.summary_warning ? "返修稿已保存；记忆整理可稍后重试" : "返修完成，记忆已同步更新", Boolean(chapter.summary_warning));
+      } finally { loading(false); }
+    },
+  });
+}
+
+function authorReviseDialog() {
+  openDialog({
+    eyebrow: "作者意见改稿",
+    title: `修改第 ${currentChapter().number} 章`,
+    submit: "按我的要求改稿",
+    fields:
+      `<div class="review-brief"><strong>你的意见是本次改稿最高优先</strong><p>无需先运行 AI 审稿。请写清要保留什么、修改什么、不能新增什么；原正文会自动保存为历史版本。</p></div>` +
+      field("instruction", "具体修改要求", "", "textarea", "例如：保留开头和结尾；把中段改成许小满先发现伤口并主动追问；周青禾仍以男性身份示人；不要新增敌人或夜间外出。"),
+    onSubmit: async (data) => {
+      if (!data.instruction.trim()) throw new Error("请先填写具体修改要求");
+      await saveChapter(true);
+      $("#formDialog").close();
+      loading(true, "改稿作者正在严格执行你的意见，原正文已自动留存版本…");
+      try {
+        const chapter = await api(`/api/chapters/${state.chapterId}/ai/revise`, {
+          method: "POST",
+          body: {
+            instruction: data.instruction,
+            mode: "author",
+            model: model(),
+            auto_summarize: true,
+          },
+        });
+        await selectNovel(state.novel.id);
+        toast(
+          chapter.summary_warning
+            ? "作者意见改稿已保存；记忆整理可稍后重试"
+            : "已按作者意见改稿，连续性记忆也已同步更新",
+          Boolean(chapter.summary_warning),
+        );
       } finally { loading(false); }
     },
   });
@@ -732,6 +1014,12 @@ async function onClick(event) {
     else if (action === "edit-character") characterDialog(state.novel.characters.find((x) => x.id === id));
     else if (action === "new-world") worldDialog();
     else if (action === "edit-world") worldDialog(state.novel.world_entries.find((x) => x.id === id));
+    else if (action === "ai-outline-segment") aiOutlineSegmentDialog();
+    else if (action === "new-outline-segment") outlineSegmentDialog();
+    else if (action === "edit-outline-segment") outlineSegmentDialog(state.novel.outline_segments.find((x) => x.id === id));
+    else if (action === "save-outline-mode") await saveOutlineMode();
+    else if (action === "preview-outline-context") await previewOutlineContext();
+    else if (action === "refresh-timeline") await refreshTimeline();
     else if (action === "select-chapter") { state.chapterId = id; await loadChapterMeta(); renderChapters(); }
     else if (action === "plan-next") planDialog();
     else if (action === "batch-write") batchWriteDialog();
@@ -741,6 +1029,8 @@ async function onClick(event) {
     else if (action === "summarize-chapter") await summarizeChapter();
     else if (action === "review-chapter") await reviewChapter();
     else if (action === "revise-chapter") reviseDialog();
+    else if (action === "author-revise-chapter") authorReviseDialog();
+    else if (action === "delete-chapter") await deleteChapterStage(id);
     else if (action === "show-versions") versionsDialog();
     else if (action === "restore-version") await restoreVersion(id);
     else if (action === "new-memory") memoryDialog();
@@ -755,10 +1045,21 @@ async function onClick(event) {
   } catch (error) { loading(false); toast(error.message, true); }
 }
 
-function onTab(event) {
+async function onTab(event) {
   const button = event.target.closest("[data-tab]");
   if (!button) return;
-  state.tab = button.dataset.tab; renderTab();
+  state.tab = button.dataset.tab;
+  if (state.tab === "timeline" && !state.novel.timeline_diagnostics) {
+    try {
+      await refreshTimeline();
+    } catch (error) {
+      loading(false);
+      renderTimeline();
+      toast(error.message, true);
+    }
+    return;
+  }
+  renderTab();
 }
 
 function onGlobalInput(event) {
@@ -850,14 +1151,45 @@ async function restoreVersion(id) {
   await selectNovel(state.novel.id); toast("历史版本已恢复，请重新整理本章记忆");
 }
 
+async function deleteChapterStage(id) {
+  const preview = await api(`/api/chapters/${id}/rollback-preview`);
+  if (!preview.can_rollback) {
+    const firstLater = preview.later_chapters[0];
+    throw new Error(`第 ${preview.chapter_number} 章不是最新阶段；请先从第 ${firstLater.number} 章之后向前删除`);
+  }
+  const effects = preview.effects || {};
+  const effectText = [
+    `${(effects.memories || []).length} 条连续性记忆`,
+    `${(effects.characters || []).length} 张本章新人物卡`,
+    `${(effects.world_entries || []).length} 条本章新规则`,
+    `${(effects.reopened_memories || []).length} 条将重新变为未解决的伏笔/任务`,
+    `${Number(effects.review_count || 0)} 份审稿报告`,
+    `${Number(effects.version_count || 0)} 个正文历史版本`,
+  ].join("、");
+  if (!confirm(
+    `确定删除第 ${preview.chapter_number} 章《${preview.chapter_title || "未命名章节"}》并退回上一阶段吗？\n\n`
+    + `将同时撤销：${effectText}。\n作者手动创建或修改过的人物与规则不会被删除。`,
+  )) return;
+  const previous = [...state.novel.chapters]
+    .filter((item) => item.number < preview.chapter_number)
+    .sort((a, b) => b.number - a.number)[0] || null;
+  await api(`/api/chapters/${id}`, { method: "DELETE" });
+  state.chapterId = previous?.id || null;
+  state.review = null;
+  state.versions = [];
+  await selectNovel(state.novel.id);
+  toast(`已删除第 ${preview.chapter_number} 章，并回退到${previous ? `第 ${previous.number} 章` : "作品开篇前"}`);
+}
+
 async function deleteItem(action, id) {
-  const labels = { "delete-character": "这个人物", "delete-world": "这条规则", "delete-memory": "这条长期记忆", "delete-novel": "整部作品及其所有章节" };
+  const labels = { "delete-character": "这个人物", "delete-world": "这条规则", "delete-outline-segment": "这个细化大纲区间", "delete-memory": "这条长期记忆", "delete-novel": "整部作品及其所有章节" };
   const targetNovelId = action === "delete-novel" ? (id || state.novel?.id) : null;
   const targetNovel = action === "delete-novel" ? state.novels.find((item) => item.id === targetNovelId) : null;
   const targetLabel = action === "delete-novel" && targetNovel ? `《${targetNovel.title}》及其所有章节` : labels[action];
   if (!confirm(`确定删除${targetLabel}吗？此操作无法撤销。`)) return;
   if (action === "delete-character") await api(`/api/characters/${id}`, { method: "DELETE" });
   if (action === "delete-world") await api(`/api/world/${id}`, { method: "DELETE" });
+  if (action === "delete-outline-segment") await api(`/api/outline-segments/${id}`, { method: "DELETE" });
   if (action === "delete-memory") await api(`/api/memories/${id}`, { method: "DELETE" });
   if (action === "delete-novel") await api(`/api/novels/${targetNovelId}`, { method: "DELETE" });
   if (action === "delete-novel") {

@@ -6,7 +6,7 @@
     <meta name="color-scheme" content="dark light" />
     <title>墨舟 · AI 小说工作台</title>
     <script>document.documentElement.dataset.theme = localStorage.getItem("mozhou-theme") || "ink";</script>
-    <link rel="stylesheet" href="/static/styles.css?v=0.12.0" />
+    <link rel="stylesheet" href="/static/styles.css?v=0.18.0" />
   </head>
   <body>
     <div class="app-shell">
@@ -50,10 +50,12 @@
           </header>
 
           <nav class="tabs" id="tabs">
-            <button data-tab="chapters" class="active">章节创作</button>
+             <button data-tab="chapters" class="active">章节创作</button>
+            <button data-tab="outlines">细化大纲</button>
             <button data-tab="characters">AI 人物档案</button>
             <button data-tab="world">AI 世界规则</button>
             <button data-tab="memory">AI 连续性</button>
+            <button data-tab="timeline">时间线检测</button>
             <button data-tab="models">模型与 API</button>
             <button data-tab="overview">作者大纲</button>
             <button data-tab="manage">小说管理</button>
@@ -80,6 +82,6 @@
 
     <div id="loading" class="loading hidden"><div class="loader"></div><p id="loadingText">正在创作…</p></div>
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
-    <script src="/static/app.js?v=0.12.0" defer></script>
+    <script src="/static/app.js?v=0.18.0" defer></script>
   </body>
 </html>
